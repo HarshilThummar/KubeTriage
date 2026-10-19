@@ -596,10 +596,7 @@ def _write_uploaded_kubeconfigs(uploaded_files, destination: Path):
 
 
 def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, max_events: int):
-    """Render the shared dashboard for either local or uploaded kubeconfigs."""
-    st.title("🩺 KubeTriage")
-    st.markdown('<div class="kt-subtitle">Kubernetes incident triage · multi-cluster · read-only</div>', unsafe_allow_html=True)
-    st.info("Select a cluster and namespace to inspect pod health, warning events, node conditions, and persistent volume claims. KubeTriage does not modify cluster resources.", icon="🛡️")
+    """Render cluster selection and scan results below the single app header."""
 
     if not shutil.which("kubectl"):
         st.error("`kubectl` was not found on the application server. Install/configure kubectl before scanning.")
@@ -614,7 +611,8 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         return
 
     context_map = {f"{context}  ·  {path.name}": (path, context) for path, context in contexts}
-    cluster_col, cluster_info_col = st.columns([5, 2])
+    # Both primary selectors use the same 5:2 grid so their input widths align.
+    cluster_col, cluster_side_col = st.columns([5, 2], vertical_alignment="bottom")
     with cluster_col:
         selected_label = st.selectbox(
             "1. Select cluster / context", list(context_map),
@@ -622,8 +620,7 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
             key=f"cluster_selection::{source_id}",
         )
     kubeconfig, context = context_map[selected_label]
-    with cluster_info_col:
-        st.markdown("<div style='height:29px'></div>", unsafe_allow_html=True)
+    with cluster_side_col:
         st.caption(f"Selected context: `{context}`")
 
     namespace_key = f"namespace_selection::{source_id}::{context}::{kubeconfig.name}"
@@ -640,14 +637,13 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
     current = st.session_state.get(namespace_key, "All namespaces")
     if current not in options:
         current = "All namespaces"
-    ns_col, refresh_col = st.columns([5, 1.5], vertical_alignment="bottom")
+    ns_col, namespace_side_col = st.columns([5, 2], vertical_alignment="bottom")
     with ns_col:
         namespace = st.selectbox(
             "2. Select namespace", options, index=options.index(current), key=namespace_key,
             help=f"All {len(namespaces)} namespaces returned by the selected cluster API are listed, plus All namespaces.",
         )
-    with refresh_col:
-        st.markdown("<div style='height:29px'></div>", unsafe_allow_html=True)
+    with namespace_side_col:
         refresh = st.button("↻ Refresh namespaces", use_container_width=True, key=f"refresh::{source_id}::{context}")
     if refresh:
         try:

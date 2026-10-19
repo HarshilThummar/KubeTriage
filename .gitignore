@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets and local configuration
+.env
+*.kubeconfig
+kubeconfig
+kubeconfig.yaml
+kubeconfig.yml
+*-kubeconfig.yaml
+*-kubeconfig.yml
+
+# Generated reports
+reports/
+*-report.md
+incident-report.md
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store

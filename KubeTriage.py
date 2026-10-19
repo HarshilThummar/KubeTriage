@@ -1,21 +1,7 @@
 #!/usr/bin/env python3
-"""
-KubeTriage: multi-cluster, read-only Kubernetes triage CLI.
-
-Python 3.9+; requires kubectl and valid credentials for each kubeconfig.
-
-Default kubeconfig directory:
-  ~/Downloads/Duplo Kube Configs
-
-Examples:
-  python3 kubetriage.py --list-contexts
-  python3 kubetriage.py --scan all --report reports/all-clusters.md
-  python3 kubetriage.py --scan duploinfra-dev --report reports/dev.md
-  python3 kubetriage.py --config-dir "$HOME/.kube" --scan all
-
-The scanner explicitly supplies --kubeconfig and --context for every command.
-It only performs kubectl get/config view commands; it never mutates resources.
-"""
+# KubeTriage: read-only multi-cluster Kubernetes incident triage.
+# Streamlit UI: streamlit run KubeTriage.py
+# CLI mode: python3 KubeTriage.py --scan CONTEXT --namespace NAMESPACE --report reports/report.md
 
 import argparse
 import json
@@ -93,6 +79,40 @@ def add_finding(findings, cluster, namespace, resource, severity, issue, evidenc
         "evidence": evidence,
         "action": action,
     })
+
+
+def concise_event_evidence(messages, max_chars=500):
+    """Choose the most diagnostic event message without dumping repeated event history."""
+    if not messages:
+        return ""
+    unique = []
+    seen = set()
+    for raw in messages:
+        message = " ".join((raw or "").split())
+        if not message or message in seen:
+            continue
+        seen.add(message)
+        unique.append(message)
+
+    # Prefer concrete registry/controller errors over generic retry/backoff messages.
+    priority_tokens = (
+        "not found", "unauthorized", "authentication required", "denied",
+        "timed out", "no such host", "connection refused", "failed to pull",
+        "failedscheduling", "failedmount", "failedattachvolume",
+    )
+    def score(message):
+        low = message.lower()
+        return (
+            0 if any(token in low for token in priority_tokens) else 1,
+            len(message),
+        )
+    chosen = sorted(unique, key=score)
+    result = chosen[0]
+    if len(result) > max_chars:
+        result = result[:max_chars - 3].rstrip() + "..."
+    if len(unique) > 1:
+        result += f" (selected from {len(unique)} distinct event messages)"
+    return result
 
 
 def analyze_pods(pods, findings, cluster, namespace_filter=None):
@@ -271,16 +291,18 @@ def analyze_events(events, findings, cluster, namespace_filter=None, max_events=
                 f"Then inspect TargetGroupBinding/{name} with `kubectl describe targetgroupbinding {name} -n {namespace}`. "
                 "Confirm `spec.serviceRef.name` matches an existing Service. A running Pod does not guarantee that this Service exists."
             )
+            evidence = concise_event_evidence([message]) or message
         else:
             issue = f"Kubernetes event needs investigation: {reason}"
             action = (
                 f"Describe {kind}/{name} in namespace {namespace} and inspect its recent Events. "
                 "Validate the underlying cause before changing resources."
             )
+            evidence = concise_event_evidence([message]) or message
 
         add_finding(
             findings, cluster, namespace, f"{kind}/{name}", severity,
-            issue, message, action
+            issue, evidence, action
         )
         emitted += 1
         if emitted >= max_events:
@@ -356,12 +378,15 @@ def scan_cluster(kubeconfig, context, namespace, max_events):
     for pod in data["pods"].get("items", []):
         meta = pod.get("metadata", {})
         key = (meta.get("namespace", "default"), meta.get("name", ""))
-        extra = " ".join(event_messages.get(key, []))
-        if extra:
+        selected_evidence = concise_event_evidence(event_messages.get(key, []))
+        if selected_evidence:
             for container in pod.get("status", {}).get("containerStatuses", []) or []:
                 waiting_state = (container.get("state", {}) or {}).get("waiting", {})
                 if waiting_state and waiting_state.get("reason") in ("ErrImagePull", "ImagePullBackOff"):
-                    waiting_state["message"] = (waiting_state.get("message", "") + " " + extra).strip()
+                    current_message = (waiting_state.get("message") or "").strip()
+                    waiting_state["message"] = " ".join(
+                        part for part in (current_message, selected_evidence) if part
+                    )
 
     analyze_pods(data["pods"], findings, context, namespace)
     analyze_events(data["events"], findings, context, namespace, max_events)
@@ -389,7 +414,7 @@ def make_report(findings, scan_summaries, config_dir, namespace):
         if summary.get("error"):
             lines.append(f"\n**Error for `{summary['context']}`:** {summary['error']}\n")
 
-    lines += ["", "## Findings", "", "Findings are grouped by likely problem to reduce duplicate symptoms. Severity is a triage hint, not proof of root cause.", ""]
+    lines += ["", "## Findings", "", "Related symptoms are grouped to reduce duplicate findings. Evidence is taken from Kubernetes state/events; likely causes are hypotheses to verify before changing resources.", ""]
     if not findings:
         lines.append("No findings matched the current checks. This does not guarantee cluster health.")
     else:
@@ -415,109 +440,309 @@ def make_report(findings, scan_summaries, config_dir, namespace):
     ]
     return "\n".join(lines)
 
+"""KubeTriage Streamlit UI and CLI entry point."""
 
-def main():
-    parser = argparse.ArgumentParser(description="Read-only multi-cluster Kubernetes triage.")
-    parser.add_argument(
-        "--config-dir", default=str(DEFAULT_CONFIG_DIR),
-        help=f"Directory containing kubeconfig YAML files (default: {DEFAULT_CONFIG_DIR})"
-    )
-    parser.add_argument(
-        "--scan", default="all",
-        help="Context name to scan, or 'all' to scan every discovered context (default: all)"
-    )
-    parser.add_argument("--list-contexts", action="store_true", help="List discovered kubeconfig/context pairs and exit.")
-    parser.add_argument("--namespace", help="Filter findings to a namespace.")
-    parser.add_argument("--report", help="Write consolidated Markdown report to this path.")
-    parser.add_argument("--max-events", type=int, default=30, help="Max distinct warning events per context (default: 30).")
-    args = parser.parse_args()
+import os
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
 
+DEFAULT_REPORT_DIR = Path(__file__).resolve().parent / "reports"
+
+
+def get_contexts(config_dir: Path):
+    """Discover every context in every YAML kubeconfig in the configured directory."""
+    return discover_contexts(config_dir)
+
+
+def get_namespaces(kubeconfig: Path, context: str) -> list[str]:
+    """Fetch every namespace live from the selected Kubernetes context."""
+    payload = run_kubectl(kubeconfig, context, ["get", "namespaces", "-o", "json"])
+    return sorted(
+        {item.get("metadata", {}).get("name", "") for item in payload.get("items", [])
+         if item.get("metadata", {}).get("name")},
+        key=str.casefold,
+    )
+
+
+def severity_counts(findings: list[dict]):
+    counts = {severity: 0 for severity in SEVERITY_ORDER}
+    for finding in findings:
+        severity = finding.get("severity", "INFO")
+        counts[severity] = counts.get(severity, 0) + 1
+    return counts
+
+
+def run_cli(args):
+    """Keep the original command-line workflow available alongside the UI."""
+    config_dir = Path(args.config_dir).expanduser().resolve()
     if not shutil.which("kubectl"):
         print("ERROR: kubectl was not found in PATH.", file=sys.stderr)
         return 2
-
-    config_dir = Path(args.config_dir).expanduser().resolve()
     try:
-        pairs = discover_contexts(config_dir)
+        contexts = get_contexts(config_dir)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-
-    if not pairs:
-        print(f"No contexts found in YAML files under: {config_dir}", file=sys.stderr)
-        return 2
-
     if args.list_contexts:
-        print(f"Discovered contexts in {config_dir}:")
-        for file_path, context in pairs:
-            print(f"- {context}  [file: {file_path.name}]")
+        if not contexts:
+            print(f"No usable contexts found in {config_dir}")
+            return 1
+        for path, context in contexts:
+            print(f"{context}\t{path}")
         return 0
-
-    if args.scan.lower() != "all":
-        pairs = [(path, context) for path, context in pairs if context == args.scan]
-        if not pairs:
-            print(f"ERROR: Context '{args.scan}' was not found in {config_dir}.", file=sys.stderr)
-            print("Run: python3 kubetriage.py --list-contexts", file=sys.stderr)
-            return 2
-
-    findings = []
-    summaries = []
-    print(f"KubeTriage — scanning {len(pairs)} context(s)")
-    print(f"Config directory: {config_dir}")
-    print(f"Namespace filter: {args.namespace or 'all namespaces'}")
-    print()
-
-    for kubeconfig, context in pairs:
-        print(f"[SCAN] {context} ({kubeconfig.name})")
+    if not args.scan:
+        print("Use --list-contexts or --scan CONTEXT (or --scan all).", file=sys.stderr)
+        return 2
+    selected = contexts if args.scan == "all" else [pair for pair in contexts if pair[1] == args.scan]
+    if not selected:
+        print(f"No matching context found for {args.scan!r} in {config_dir}", file=sys.stderr)
+        return 2
+    findings, summaries = [], []
+    for kubeconfig, context in selected:
         summary = {"context": context, "file": kubeconfig.name}
         try:
-            cluster_findings, counts = scan_cluster(
-                kubeconfig, context, args.namespace, max(1, args.max_events)
-            )
-            findings.extend(cluster_findings)
+            found, counts = scan_cluster(kubeconfig, context, args.namespace, args.max_events)
+            findings.extend(found)
             summary.update({"result": "OK", "counts": counts})
-            print(f"       OK — {counts}; findings={len(cluster_findings)}")
+            print(f"[{context}] scanned: {counts}")
         except RuntimeError as exc:
             summary.update({"result": "ERROR", "error": str(exc)})
-            print(f"       ERROR — {exc}", file=sys.stderr)
+            print(f"[{context}] ERROR: {exc}", file=sys.stderr)
         summaries.append(summary)
-
-    print()
-    successful = sum(1 for s in summaries if s["result"] == "OK")
-    failed = sum(1 for s in summaries if s["result"] == "ERROR")
-    print(f"Scan complete: {successful} cluster(s) scanned successfully; {failed} failed; {len(findings)} finding(s).")
-
-    ordered_findings = sorted(findings, key=lambda x: (
-        SEVERITY_ORDER.get(x["severity"], 99), x["cluster"], x["namespace"], x["resource"]
-    ))
-    if not ordered_findings:
-        print("Summary: No issues matched the current checks. This does not guarantee the cluster is healthy.")
-    else:
-        print("SUMMARY — what needs attention")
-        for item in ordered_findings:
-            print(f"- [{item['severity']}] Cluster: {item['cluster']} | Namespace: {item['namespace']}")
-            print(f"  Resource: {item['resource']}")
-            print(f"  Meaning: {item['issue']}")
-            print(f"  Evidence: {item['evidence']}")
-            print(f"  What to check: {item['action']}")
-            print()
-
+    report = make_report(findings, summaries, config_dir, args.namespace)
     if args.report:
         report_path = Path(args.report).expanduser()
-        try:
-            report_path.parent.mkdir(parents=True, exist_ok=True)
-            report_path.write_text(
-                make_report(findings, summaries, config_dir, args.namespace),
-                encoding="utf-8"
-            )
-            print(f"\nMarkdown report written to: {report_path.resolve()}")
-        except OSError as exc:
-            print(f"ERROR: Could not write report: {exc}", file=sys.stderr)
-            return 2
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(report, encoding="utf-8")
+        print(f"Report saved to {report_path.resolve()}")
+    else:
+        print(report)
+    return 0 if any(item.get("result") == "OK" for item in summaries) else 1
 
-    # Return nonzero if any context could not be scanned, useful for automation.
-    return 1 if any(s["result"] == "ERROR" for s in summaries) else 0
+
+def main():
+    import streamlit as st
+
+    st.set_page_config(page_title="KubeTriage", page_icon="🩺", layout="wide")
+    st.markdown("""
+    <style>
+      .block-container {padding-top: 1.7rem; padding-bottom: 2.5rem; max-width: 1500px;}
+      [data-testid="stMetric"] {background: rgba(128,128,128,.08); border: 1px solid rgba(128,128,128,.22); padding: 14px 16px; border-radius: 12px;}
+      div[data-testid="stExpander"] {border-radius: 10px; border: 1px solid rgba(128,128,128,.25);}
+      .kt-subtitle {color: #9aa4b2; margin-top: -12px; margin-bottom: 18px;}
+      .kt-pill {display:inline-block; padding:3px 9px; border-radius:999px; background:rgba(128,128,128,.13); font-size:.8rem;}
+      div[data-testid="stDataFrame"] {border: 1px solid rgba(128,128,128,.2); border-radius: 8px; overflow: hidden;}
+    </style>
+    """, unsafe_allow_html=True)
+
+    with st.sidebar:
+        st.title("⚙️ Configuration")
+        config_dir_text = st.text_input(
+            "Kubeconfig directory",
+            value=os.environ.get("KUBETRIAGE_CONFIG_DIR", str(DEFAULT_CONFIG_DIR)),
+            help="Directory containing YAML kubeconfig files. Contexts are discovered from these files.",
+        )
+        max_events = st.number_input(
+            "Maximum event findings", min_value=1, max_value=200, value=30, step=1,
+            help="Caps the number of distinct event-based findings included in each scan. Pod, node, and PVC checks are still performed independently.",
+        )
+        st.caption("🔒 Credentials stay in your local kubeconfig files. They are not uploaded by KubeTriage.")
+        with st.expander("What does this setting do?", expanded=False):
+            st.write("**Maximum event findings** limits noisy/repeated Kubernetes event findings so one scan stays readable. Increase it when investigating a busy namespace; it does not limit the number of pods, nodes, or PVCs checked.")
+        st.divider()
+        st.markdown("**Scan safeguards**")
+        st.caption("✓ Read-only Kubernetes API queries")
+        st.caption("✓ No resource changes or deletions")
+        st.caption("✓ Namespace list fetched from the selected cluster")
+
+    config_dir = Path(config_dir_text).expanduser().resolve()
+    st.title("🩺 KubeTriage")
+    st.markdown('<div class="kt-subtitle">Kubernetes incident triage · multi-cluster · read-only</div>', unsafe_allow_html=True)
+    st.info("Select a cluster and namespace to inspect pod health, warning events, node conditions, and persistent volume claims. KubeTriage does not modify cluster resources.", icon="🛡️")
+
+    if not shutil.which("kubectl"):
+        st.error("`kubectl` was not found in PATH. Install/configure kubectl, then restart the app.")
+        st.stop()
+    if not config_dir.is_dir():
+        st.error(f"Kubeconfig directory does not exist: `{config_dir}`")
+        st.stop()
+    try:
+        contexts = get_contexts(config_dir)
+    except RuntimeError as exc:
+        st.error(str(exc))
+        st.stop()
+    if not contexts:
+        st.warning(f"No usable contexts found in YAML kubeconfig files under `{config_dir}`.")
+        st.stop()
+
+    context_map = {f"{context}  ·  {path.name}  ·  {path}": (path, context) for path, context in contexts}
+    cluster_col, cluster_info_col = st.columns([5, 2])
+    with cluster_col:
+        selected_label = st.selectbox(
+            "1. Select cluster / context", list(context_map),
+            help="Every context discovered from the YAML kubeconfig files is available here.",
+        )
+    kubeconfig, context = context_map[selected_label]
+    with cluster_info_col:
+        st.markdown("<div style='height:29px'></div>", unsafe_allow_html=True)
+        st.caption(f"Selected context: `{context}`")
+
+    # Fetch the full live namespace list for the selected cluster on each rerun.
+    # Errors stop the scan rather than silently reusing stale namespaces.
+    namespace_key = f"namespace_selection::{kubeconfig}::{context}"
+    try:
+        namespaces = get_namespaces(kubeconfig, context)
+    except RuntimeError as exc:
+        st.error(f"Could not retrieve namespaces from `{context}`. Check connectivity, authentication, and RBAC. No stale namespace list will be shown.\n\n{exc}")
+        st.stop()
+    if not namespaces:
+        st.warning(f"The API returned no namespaces for context `{context}`.")
+        st.stop()
+
+    options = ["All namespaces"] + namespaces
+    current = st.session_state.get(namespace_key, "All namespaces")
+    if current not in options:
+        current = "All namespaces"
+    ns_col, refresh_col = st.columns([5, 1.5], vertical_alignment="bottom")
+    with ns_col:
+        namespace = st.selectbox(
+            "2. Select namespace", options, index=options.index(current), key=namespace_key,
+            help=f"All {len(namespaces)} namespaces returned by the selected cluster API are listed, plus All namespaces.",
+        )
+    with refresh_col:
+        st.markdown("<div style='height:29px'></div>", unsafe_allow_html=True)
+        refresh = st.button("↻ Refresh", use_container_width=True, help="Fetch the namespace list from the selected cluster again.")
+    if refresh:
+        try:
+            namespaces = get_namespaces(kubeconfig, context)
+            options = ["All namespaces"] + namespaces
+            if st.session_state.get(namespace_key) not in options:
+                st.session_state[namespace_key] = "All namespaces"
+            st.success(f"Refreshed: {len(namespaces)} namespace(s) found.")
+            st.rerun()
+        except RuntimeError as exc:
+            st.error(f"Namespace refresh failed: {exc}")
+            st.stop()
+
+    namespace_filter = None if namespace == "All namespaces" else namespace
+    st.caption(f"**Scope:** `{context}` · `{kubeconfig.name}` · `{namespace}` · {len(namespaces)} namespaces discovered")
+    run_scan = st.button("▶  Run incident scan", type="primary", use_container_width=True)
+
+    if run_scan:
+        summary = {"context": context, "file": kubeconfig.name}
+        progress = st.progress(0, text="Starting read-only scan…")
+        try:
+            progress.progress(20, text="Reading pods, events, nodes, and PVCs…")
+            findings, counts = scan_cluster(kubeconfig, context, namespace_filter, max(1, int(max_events)))
+            summary.update({"result": "OK", "counts": counts})
+            summaries = [summary]
+            progress.progress(100, text="Scan complete")
+        except RuntimeError as exc:
+            summary.update({"result": "ERROR", "error": str(exc)})
+            summaries = [summary]
+            findings = []
+            progress.progress(100, text="Scan failed")
+        st.session_state["last_scan"] = {
+            "context": context, "kubeconfig": str(kubeconfig), "namespace": namespace_filter,
+            "findings": findings, "summaries": summaries, "config_dir": str(config_dir),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    result = st.session_state.get("last_scan")
+    if not result:
+        st.markdown("### Ready to scan")
+        st.caption("Choose a cluster and namespace, then run the scan. Namespace choices are loaded live from the selected cluster.")
+        return
+    if result["context"] != context or result["kubeconfig"] != str(kubeconfig) or result["namespace"] != namespace_filter:
+        st.warning("Your selection has changed. Run a new scan to display results for the current scope.")
+        return
+    errors = [item for item in result["summaries"] if item.get("result") == "ERROR"]
+    if errors:
+        for item in errors:
+            st.error(f"Scan failed for `{item['context']}`: {item.get('error', 'Unknown error')}")
+        return
+
+    findings = result["findings"]
+    summary = result["summaries"][0]
+    st.divider()
+    st.subheader("Scan overview")
+    overview = [{"Resource type": "Pods", "Count": summary["counts"].get("pods", 0)},
+                {"Resource type": "Events", "Count": summary["counts"].get("events", 0)},
+                {"Resource type": "Nodes", "Count": summary["counts"].get("nodes", 0)},
+                {"Resource type": "Persistent volume claims", "Count": summary["counts"].get("PVCs", 0)}]
+    st.dataframe(overview, hide_index=True, use_container_width=True, column_config={"Count": st.column_config.NumberColumn(format="%d")})
+
+    st.subheader("Findings by severity")
+    counts = severity_counts(findings)
+    severity_rows = [{"Severity": severity, "Findings": counts[severity], "Priority": "Immediate attention" if severity == "CRITICAL" else "High priority" if severity == "HIGH" else "Review" if severity == "MEDIUM" else "Monitor" if severity == "LOW" else "Informational"}
+                     for severity in SEVERITY_ORDER]
+    st.dataframe(severity_rows, hide_index=True, use_container_width=True,
+                 column_config={"Severity": st.column_config.TextColumn("Severity"), "Findings": st.column_config.NumberColumn("Findings", format="%d")})
+
+    st.subheader(f"Findings · {len(findings)}")
+    if not findings:
+        st.success("No findings matched the current checks. This does not guarantee cluster health.")
+    else:
+        ordered = sorted(findings, key=lambda item: (SEVERITY_ORDER.get(item.get("severity", "INFO"), 99), item.get("namespace", "-"), item.get("resource", "-")))
+        filter_col, sort_col = st.columns([2, 2])
+        with filter_col:
+            severity_filter = st.multiselect("Filter by severity", list(SEVERITY_ORDER), default=[s for s in SEVERITY_ORDER if counts[s] > 0])
+        with sort_col:
+            search = st.text_input("Search findings", placeholder="Issue, namespace, resource…")
+        visible = [item for item in ordered if item.get("severity") in severity_filter and search.casefold() in " ".join(str(item.get(k, "")) for k in ("issue", "namespace", "resource", "evidence", "action")).casefold()]
+        st.caption(f"Showing {len(visible)} of {len(findings)} findings")
+        for index, item in enumerate(visible, 1):
+            sev = item.get("severity", "INFO")
+            with st.container(border=True):
+                head_col, sev_col = st.columns([6, 1.2])
+                with head_col:
+                    st.markdown(f"**{item.get('issue', 'Finding')}**")
+                    st.caption(f"{item.get('namespace', '-')}/{item.get('resource', '-')} · context: {item.get('cluster', context)}")
+                with sev_col:
+                    st.markdown(f"`{sev}`")
+                with st.expander("Evidence and recommended next steps", expanded=(sev in ("CRITICAL", "HIGH"))):
+                    st.markdown("**Observed evidence**")
+                    st.code(str(item.get("evidence", "No evidence provided")), language=None)
+                    st.markdown("**Recommended investigation**")
+                    st.write(item.get("action", "Validate the resource and its recent events."))
+
+    report = make_report(findings, result["summaries"], Path(result["config_dir"]), result["namespace"])
+    st.divider()
+    download_col, save_col = st.columns(2)
+    report_name = f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}.md"
+    with download_col:
+        st.download_button("⬇ Download Markdown report", data=report, file_name=report_name,
+                           mime="text/markdown", use_container_width=True)
+    with save_col:
+        if st.button("💾 Save report locally", use_container_width=True,
+                      help="Writes the report to the reports/ folder beside this Python file on this machine."):
+            try:
+                DEFAULT_REPORT_DIR.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                report_path = DEFAULT_REPORT_DIR / f"kubetriage-{context}-{namespace_filter or 'all'}-{stamp}.md"
+                report_path.write_text(report, encoding="utf-8")
+                st.success(f"Report saved to `{report_path}`")
+            except OSError as exc:
+                st.error(f"Could not save report: {exc}")
+    st.caption("Heuristic diagnostics only. Validate findings before taking action. No cluster resources were changed.")
+
+
+def build_cli_parser():
+    parser = argparse.ArgumentParser(description="KubeTriage read-only Kubernetes incident triage")
+    parser.add_argument("--config-dir", default=str(DEFAULT_CONFIG_DIR), help="Directory containing YAML kubeconfig files")
+    parser.add_argument("--list-contexts", action="store_true", help="List discovered contexts")
+    parser.add_argument("--scan", help="Context name to scan, or 'all' to scan all discovered contexts")
+    parser.add_argument("--namespace", help="Limit findings to one namespace; omit to scan all namespaces")
+    parser.add_argument("--report", help="Write Markdown report to this path")
+    parser.add_argument("--max-events", type=int, default=30, help="Maximum distinct event findings per cluster")
+    return parser
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Streamlit runs this file without CLI flags. Normal Python invocation keeps CLI mode.
+    if any(arg in sys.argv[1:] for arg in ("--scan", "--list-contexts", "--help")):
+        cli_args = build_cli_parser().parse_args()
+        raise SystemExit(run_cli(cli_args))
+    main()

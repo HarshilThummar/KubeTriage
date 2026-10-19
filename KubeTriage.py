@@ -107,60 +107,107 @@ def analyze_pods(pods, findings, cluster, namespace_filter=None):
         status = pod.get("status", {})
         phase = status.get("phase", "Unknown")
         container_statuses = status.get("containerStatuses", []) or []
-        waiting = []
-        terminated = []
-        restarts = 0
+        waiting_states = []
+        restart_total = 0
+        oom_containers = []
 
         for container in container_statuses:
-            restarts += int(container.get("restartCount", 0) or 0)
+            container_name = container.get("name", "?")
+            restart_total += int(container.get("restartCount", 0) or 0)
             state = container.get("state", {}) or {}
             waiting_state = state.get("waiting", {}) or {}
-            terminated_state = state.get("terminated", {}) or {}
             if waiting_state.get("reason"):
-                waiting.append(f"{container.get('name', '?')}: {waiting_state['reason']}")
-            if terminated_state.get("reason"):
-                terminated.append(f"{container.get('name', '?')}: {terminated_state['reason']}")
+                waiting_states.append({
+                    "container": container_name,
+                    "reason": waiting_state.get("reason", ""),
+                    "message": waiting_state.get("message", ""),
+                })
             last_terminated = ((container.get("lastState") or {}).get("terminated") or {})
             if last_terminated.get("reason") == "OOMKilled":
+                oom_containers.append(container_name)
+
+        image_waits = [
+            item for item in waiting_states
+            if item["reason"] in ("ErrImagePull", "ImagePullBackOff")
+        ]
+        image_messages = " ".join(
+            item["message"] for item in image_waits if item.get("message")
+        ).lower()
+
+        if image_waits:
+            reasons = ", ".join(sorted({item["reason"] for item in image_waits}))
+            if any(token in image_messages for token in ("not found", "manifest unknown", "no such image")):
+                likely_cause = "The requested image repository or tag probably does not exist."
+                action = (
+                    "Verify the image repository and tag in the workload spec. "
+                    "For example, check `kubectl get pod " + name + " -n " + namespace +
+                    " -o jsonpath='{.spec.containers[*].image}'` and confirm that exact tag exists in the registry."
+                )
+            elif any(token in image_messages for token in ("unauthorized", "authentication required", "denied: requested access")):
+                likely_cause = "The registry rejected the pull, likely because credentials or permissions are missing or invalid."
+                action = (
+                    "Check imagePullSecrets, the workload's ServiceAccount, registry permissions, and token expiry. "
+                    "Do not print or share secret values."
+                )
+            elif any(token in image_messages for token in ("timeout", "i/o timeout", "no such host", "connection refused", "temporary failure")):
+                likely_cause = "The node may be unable to reach the image registry or resolve its hostname."
+                action = "Check node-to-registry connectivity, DNS, proxy/firewall rules, and registry availability."
+            else:
+                likely_cause = "Kubernetes could not pull the container image; the available evidence does not yet identify the exact cause."
+                action = "Run `kubectl describe pod " + name + " -n " + namespace + "` and inspect the latest Failed event for the registry error."
+            evidence_parts = [f"Container state: {reasons}"]
+            for item in image_waits:
+                if item.get("message"):
+                    evidence_parts.append(f"{item['container']}: {item['message']}")
+            add_finding(
+                findings, cluster, namespace, resource, "HIGH",
+                "Image pull failed", "; ".join(evidence_parts),
+                f"Likely cause: {likely_cause} Next step: {action}"
+            )
+        else:
+            if phase == "Pending":
                 add_finding(
-                    findings, cluster, namespace, resource, "HIGH", "Container was OOM-killed",
-                    f"Container={container.get('name', '?')}; restartCount={container.get('restartCount', 0)}",
-                    "Check memory requests/limits and actual usage; inspect previous container logs."
+                    findings, cluster, namespace, resource, "HIGH", "Pod is not running yet",
+                    "Pod phase is Pending and no image-pull failure was detected in container status.",
+                    f"Run `kubectl describe pod {name} -n {namespace}` and check scheduling events, node capacity, taints, and PVCs."
                 )
 
-        if phase == "Pending":
-            add_finding(
-                findings, cluster, namespace, resource, "HIGH", "Pod is Pending",
-                "Pod has not reached Running; scheduling, image pull, or storage may be blocking it.",
-                f"Run: kubectl --context {cluster} describe pod {name} -n {namespace}; inspect events, taints, capacity, and PVCs."
-            )
+            for item in waiting_states:
+                reason = item["reason"]
+                if reason in ("ErrImagePull", "ImagePullBackOff"):
+                    continue
+                severity = "HIGH" if reason in (
+                    "CrashLoopBackOff", "CreateContainerConfigError", "CreateContainerError"
+                ) else "MEDIUM"
+                if reason == "CrashLoopBackOff":
+                    issue = "Container keeps restarting"
+                    action = (
+                        f"Check current logs with `kubectl logs {name} -n {namespace} -c {item['container']}` "
+                        f"and previous logs with `kubectl logs {name} -n {namespace} -c {item['container']} --previous`."
+                    )
+                elif reason == "CreateContainerConfigError":
+                    issue = "Container configuration could not be loaded"
+                    action = "Check referenced ConfigMaps, Secrets, environment variables, and the pod's Events."
+                else:
+                    issue = f"Container is waiting: {reason}"
+                    action = f"Describe pod {name} in namespace {namespace} and inspect the container state and Events."
+                evidence = f"Container {item['container']}: {reason}"
+                if item.get("message"):
+                    evidence += f" — {item['message']}"
+                add_finding(findings, cluster, namespace, resource, severity, issue, evidence, action)
 
-        if waiting:
-            evidence = ", ".join(sorted(set(waiting)))
-            high_reasons = ("CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError")
-            severity = "HIGH" if any(reason in evidence for reason in high_reasons) else "MEDIUM"
-            if "CrashLoopBackOff" in evidence:
-                action = f"Inspect: kubectl --context {cluster} logs {name} -n {namespace} --all-containers --previous"
-            else:
-                action = f"Describe the pod and verify image, registry access, secrets, and configuration."
+        if oom_containers:
             add_finding(
-                findings, cluster, namespace, resource, severity, "Container is waiting", evidence, action
+                findings, cluster, namespace, resource, "HIGH", "Container was terminated for using too much memory",
+                "OOMKilled was recorded for: " + ", ".join(sorted(set(oom_containers))),
+                "Check container memory requests/limits and actual usage; inspect previous logs and memory metrics."
             )
-
-        if restarts >= 5:
+        elif restart_total >= 5 and not image_waits:
             add_finding(
-                findings, cluster, namespace, resource, "MEDIUM", "High container restart count",
-                f"Total restartCount across current container statuses: {restarts}",
-                f"Inspect previous logs and events for pod {name} in namespace {namespace}."
+                findings, cluster, namespace, resource, "MEDIUM", "Container has restarted repeatedly",
+                f"Total restartCount across current container statuses: {restart_total}",
+                f"Inspect logs and events for pod {name} in namespace {namespace}; use `--previous` to inspect the last terminated container."
             )
-
-        if terminated and phase != "Succeeded":
-            add_finding(
-                findings, cluster, namespace, resource, "MEDIUM", "Container has a termination reason",
-                ", ".join(sorted(set(terminated))),
-                "Inspect pod events and previous logs to determine why the container terminated."
-            )
-
 
 def analyze_events(events, findings, cluster, namespace_filter=None, max_events=30):
     items = events.get("items", [])
@@ -171,54 +218,73 @@ def analyze_events(events, findings, cluster, namespace_filter=None, max_events=
         ),
         reverse=True,
     )
-    seen = set()
+    seen_categories = set()
     emitted = 0
     interesting_reasons = {
         "FailedScheduling", "FailedMount", "FailedAttachVolume",
         "BackOff", "Unhealthy", "FailedCreate", "Failed",
     }
+
+    # Pod image-pull findings are already summarized from container status.
+    image_pull_pods = {
+        (item["namespace"], item["resource"].removeprefix("Pod/"))
+        for item in findings
+        if item["issue"] == "Image pull failed"
+    }
+
     for event in items:
         namespace = event.get("metadata", {}).get("namespace", "default")
         if namespace_filter and namespace != namespace_filter:
             continue
         reason = event.get("reason", "Unknown")
-        if event.get("type") != "Warning" and reason not in interesting_reasons:
-            continue
+        message = (event.get("message") or "No event message provided.").replace("\n", " ").strip()
         involved = event.get("involvedObject", {}) or {}
         kind = involved.get("kind", "Object")
         name = involved.get("name", "unknown")
-        message = (event.get("message") or "No event message provided.").replace("\n", " ").strip()
-        key = (namespace, kind, name, reason, message)
-        if key in seen:
+
+        if kind == "Pod" and (namespace, name) in image_pull_pods:
             continue
-        seen.add(key)
+        if event.get("type") != "Warning" and reason not in interesting_reasons and reason != "BackendNotFound":
+            continue
+
+        # Collapse repeated events for the same resource and reason into one report item.
+        category = reason
+        if reason == "BackendNotFound" and "Service" in message and "not found" in message:
+            category = "missing-service-backend"
+        elif reason in ("Failed", "BackOff") and any(
+            token in message.lower() for token in ("imagepull", "pulling image", "pull image", "image ")
+        ):
+            category = "image-pull"
+        dedupe_key = (namespace, kind, name, category)
+        if dedupe_key in seen_categories:
+            continue
+        seen_categories.add(dedupe_key)
+
         severity = "HIGH" if reason in {
             "FailedScheduling", "FailedMount", "FailedAttachVolume", "FailedCreate", "Failed"
-        } else "MEDIUM"
+        } or reason == "BackendNotFound" else "MEDIUM"
+
         if reason == "BackendNotFound" and "Service" in message and "not found" in message:
-            issue = "Load balancer binding references a missing Service"
+            issue = "Load balancer binding references a Service that was not found"
             action = (
-                f"Check Services in namespace {namespace}: kubectl get svc -n {namespace}. "
-                f"Then inspect TargetGroupBinding/{name}: kubectl describe targetgroupbinding {name} -n {namespace}. "
-                "Confirm the Service name in spec.serviceRef.name matches an existing Service. "
-                "A running Pod does not guarantee that a Service with the referenced name exists."
+                f"Check Services in namespace {namespace} with `kubectl get svc -n {namespace}`. "
+                f"Then inspect TargetGroupBinding/{name} with `kubectl describe targetgroupbinding {name} -n {namespace}`. "
+                "Confirm `spec.serviceRef.name` matches an existing Service. A running Pod does not guarantee that this Service exists."
             )
-            evidence = message
         else:
-            issue = f"Kubernetes event: {reason}"
+            issue = f"Kubernetes event needs investigation: {reason}"
             action = (
-                f"Describe {kind}/{name} in namespace {namespace} and inspect its Events. "
-                "Validate the underlying cause before making changes."
+                f"Describe {kind}/{name} in namespace {namespace} and inspect its recent Events. "
+                "Validate the underlying cause before changing resources."
             )
-            evidence = message
+
         add_finding(
             findings, cluster, namespace, f"{kind}/{name}", severity,
-            issue, evidence, action
+            issue, message, action
         )
         emitted += 1
         if emitted >= max_events:
             break
-
 
 def analyze_nodes(nodes, findings, cluster):
     for node in nodes.get("items", []):
@@ -271,6 +337,32 @@ def scan_cluster(kubeconfig, context, namespace, max_events):
         data[key] = run_kubectl(kubeconfig, context, command)
         counts[key] = len(data[key].get("items", []))
 
+    # Enrich container waiting states with relevant pod event messages. The status
+    # may only say "Back-off pulling image", while the event contains the useful
+    # registry response such as "manifest not found" or "unauthorized".
+    event_messages = {}
+    for event in data["events"].get("items", []):
+        involved = event.get("involvedObject", {}) or {}
+        if involved.get("kind") != "Pod":
+            continue
+        event_namespace = event.get("metadata", {}).get("namespace", "default")
+        if namespace and event_namespace != namespace:
+            continue
+        key = (event_namespace, involved.get("name", ""))
+        message = (event.get("message") or "").strip()
+        if message:
+            event_messages.setdefault(key, []).append(message)
+
+    for pod in data["pods"].get("items", []):
+        meta = pod.get("metadata", {})
+        key = (meta.get("namespace", "default"), meta.get("name", ""))
+        extra = " ".join(event_messages.get(key, []))
+        if extra:
+            for container in pod.get("status", {}).get("containerStatuses", []) or []:
+                waiting_state = (container.get("state", {}) or {}).get("waiting", {})
+                if waiting_state and waiting_state.get("reason") in ("ErrImagePull", "ImagePullBackOff"):
+                    waiting_state["message"] = (waiting_state.get("message", "") + " " + extra).strip()
+
     analyze_pods(data["pods"], findings, context, namespace)
     analyze_events(data["events"], findings, context, namespace, max_events)
     analyze_nodes(data["nodes"], findings, context)
@@ -297,7 +389,7 @@ def make_report(findings, scan_summaries, config_dir, namespace):
         if summary.get("error"):
             lines.append(f"\n**Error for `{summary['context']}`:** {summary['error']}\n")
 
-    lines += ["", "## Findings", ""]
+    lines += ["", "## Findings", "", "Findings are grouped by likely problem to reduce duplicate symptoms. Severity is a triage hint, not proof of root cause.", ""]
     if not findings:
         lines.append("No findings matched the current checks. This does not guarantee cluster health.")
     else:
@@ -391,9 +483,9 @@ def main():
         summaries.append(summary)
 
     print()
-    print(f"Completed: {sum(1 for s in summaries if s['result'] == 'OK')} successful, "
-          f"{sum(1 for s in summaries if s['result'] == 'ERROR')} failed; "
-          f"{len(findings)} finding(s).")
+    successful = sum(1 for s in summaries if s["result"] == "OK")
+    failed = sum(1 for s in summaries if s["result"] == "ERROR")
+    print(f"Scan complete: {successful} cluster(s) scanned successfully; {failed} failed; {len(findings)} finding(s).")
 
     ordered_findings = sorted(findings, key=lambda x: (
         SEVERITY_ORDER.get(x["severity"], 99), x["cluster"], x["namespace"], x["resource"]

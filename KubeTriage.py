@@ -8,6 +8,8 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
+import hashlib
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -522,84 +524,117 @@ def run_cli(args):
     return 0 if any(item.get("result") == "OK" for item in summaries) else 1
 
 
-def main():
-    import streamlit as st
+def _validate_uploaded_kubeconfig(raw: bytes, display_name: str):
+    """Validate a self-contained kubeconfig before handing it to kubectl.
 
-    st.set_page_config(page_title="KubeTriage", page_icon="🩺", layout="wide")
-    st.markdown("""
-    <style>
-      .block-container {padding-top: 1.7rem; padding-bottom: 2.5rem; max-width: 1500px;}
-      [data-testid="stMetric"] {background: rgba(128,128,128,.08); border: 1px solid rgba(128,128,128,.22); padding: 14px 16px; border-radius: 12px;}
-      div[data-testid="stExpander"] {border-radius: 10px; border: 1px solid rgba(128,128,128,.25);}
-      .kt-subtitle {color: #9aa4b2; margin-top: -12px; margin-bottom: 18px;}
-      .kt-pill {display:inline-block; padding:3px 9px; border-radius:999px; background:rgba(128,128,128,.13); font-size:.8rem;}
-      div[data-testid="stDataFrame"] {border: 1px solid rgba(128,128,128,.2); border-radius: 8px; overflow: hidden;}
-    </style>
-    """, unsafe_allow_html=True)
+    Uploaded kubeconfigs are untrusted input. Reject exec/auth-provider plugins and
+    external credential/CA file paths because these can execute code or depend on
+    files that do not exist on the server.
+    """
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError("PyYAML is required for kubeconfig uploads. Install it with: python -m pip install pyyaml") from exc
+    try:
+        config = yaml.safe_load(raw.decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"{display_name}: invalid YAML: {exc}") from exc
+    if not isinstance(config, dict) or not isinstance(config.get("clusters"), list) or not isinstance(config.get("contexts"), list):
+        raise RuntimeError(f"{display_name}: this does not look like a Kubernetes kubeconfig.")
 
-    with st.sidebar:
-        st.title("⚙️ Configuration")
-        config_dir_text = st.text_input(
-            "Kubeconfig directory",
-            value=os.environ.get("KUBETRIAGE_CONFIG_DIR", str(DEFAULT_CONFIG_DIR)),
-            help="Directory containing YAML kubeconfig files. Contexts are discovered from these files.",
+    errors = []
+    for user_entry in config.get("users", []) or []:
+        user = (user_entry or {}).get("user", {}) or {}
+        user_name = (user_entry or {}).get("name", "unnamed user")
+        if "exec" in user:
+            errors.append(f"user {user_name!r} uses an exec credential plugin")
+        if "auth-provider" in user:
+            errors.append(f"user {user_name!r} uses an auth-provider plugin")
+        for field in ("client-certificate", "client-key", "tokenFile"):
+            if user.get(field):
+                errors.append(f"user {user_name!r} references external file field {field!r}")
+
+    for cluster_entry in config.get("clusters", []) or []:
+        cluster = (cluster_entry or {}).get("cluster", {}) or {}
+        cluster_name = (cluster_entry or {}).get("name", "unnamed cluster")
+        if cluster.get("certificate-authority"):
+            errors.append(f"cluster {cluster_name!r} references an external certificate-authority file")
+
+    if errors:
+        details = "; ".join(errors[:6])
+        extra = " (and more)" if len(errors) > 6 else ""
+        raise RuntimeError(
+            f"{display_name}: this kubeconfig depends on local plugins or files that cannot safely be used by the hosted app: "
+            f"{details}{extra}. Upload a self-contained kubeconfig with embedded certificate data or token credentials. "
+            "KubeTriage deliberately does not execute uploaded credential plugins."
         )
-        max_events = st.number_input(
-            "Maximum event findings", min_value=1, max_value=200, value=30, step=1,
-            help="Caps the number of distinct event-based findings included in each scan. Pod, node, and PVC checks are still performed independently.",
-        )
-        st.caption("🔒 Credentials stay in your local kubeconfig files. They are not uploaded by KubeTriage.")
-        with st.expander("What does this setting do?", expanded=False):
-            st.write("**Maximum event findings** limits noisy/repeated Kubernetes event findings so one scan stays readable. Increase it when investigating a busy namespace; it does not limit the number of pods, nodes, or PVCs checked.")
-        st.divider()
-        st.markdown("**Scan safeguards**")
-        st.caption("✓ Read-only Kubernetes API queries")
-        st.caption("✓ No resource changes or deletions")
-        st.caption("✓ Namespace list fetched from the selected cluster")
+    return config
 
-    config_dir = Path(config_dir_text).expanduser().resolve()
+
+def _write_uploaded_kubeconfigs(uploaded_files, destination: Path):
+    """Write validated uploads to private temporary files and return their paths."""
+    paths = []
+    total_bytes = 0
+    for index, uploaded in enumerate(uploaded_files, start=1):
+        raw = uploaded.getvalue()
+        total_bytes += len(raw)
+        if len(raw) > 2 * 1024 * 1024:
+            raise RuntimeError(f"{uploaded.name}: file exceeds the 2 MiB upload limit.")
+        if total_bytes > 10 * 1024 * 1024:
+            raise RuntimeError("Combined kubeconfig uploads exceed the 10 MiB limit.")
+        _validate_uploaded_kubeconfig(raw, uploaded.name)
+        target = destination / f"uploaded-kubeconfig-{index:03d}.yaml"
+        target.write_bytes(raw)
+        try:
+            target.chmod(0o600)
+        except OSError:
+            pass
+        paths.append(target)
+    if not paths:
+        raise RuntimeError("Upload at least one kubeconfig YAML file to continue.")
+    return paths
+
+
+def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, max_events: int):
+    """Render the shared dashboard for either local or uploaded kubeconfigs."""
     st.title("🩺 KubeTriage")
     st.markdown('<div class="kt-subtitle">Kubernetes incident triage · multi-cluster · read-only</div>', unsafe_allow_html=True)
     st.info("Select a cluster and namespace to inspect pod health, warning events, node conditions, and persistent volume claims. KubeTriage does not modify cluster resources.", icon="🛡️")
 
     if not shutil.which("kubectl"):
-        st.error("`kubectl` was not found in PATH. Install/configure kubectl, then restart the app.")
-        st.stop()
-    if not config_dir.is_dir():
-        st.error(f"Kubeconfig directory does not exist: `{config_dir}`")
-        st.stop()
+        st.error("`kubectl` was not found on the application server. Install/configure kubectl before scanning.")
+        return
     try:
         contexts = get_contexts(config_dir)
     except RuntimeError as exc:
         st.error(str(exc))
-        st.stop()
+        return
     if not contexts:
-        st.warning(f"No usable contexts found in YAML kubeconfig files under `{config_dir}`.")
-        st.stop()
+        st.warning("No usable contexts were found in the selected kubeconfig source.")
+        return
 
-    context_map = {f"{context}  ·  {path.name}  ·  {path}": (path, context) for path, context in contexts}
+    context_map = {f"{context}  ·  {path.name}": (path, context) for path, context in contexts}
     cluster_col, cluster_info_col = st.columns([5, 2])
     with cluster_col:
         selected_label = st.selectbox(
             "1. Select cluster / context", list(context_map),
-            help="Every context discovered from the YAML kubeconfig files is available here.",
+            help="Contexts are discovered from the kubeconfig files you selected.",
+            key=f"cluster_selection::{source_id}",
         )
     kubeconfig, context = context_map[selected_label]
     with cluster_info_col:
         st.markdown("<div style='height:29px'></div>", unsafe_allow_html=True)
         st.caption(f"Selected context: `{context}`")
 
-    # Fetch the full live namespace list for the selected cluster on each rerun.
-    # Errors stop the scan rather than silently reusing stale namespaces.
-    namespace_key = f"namespace_selection::{kubeconfig}::{context}"
+    namespace_key = f"namespace_selection::{source_id}::{context}::{kubeconfig.name}"
     try:
         namespaces = get_namespaces(kubeconfig, context)
     except RuntimeError as exc:
         st.error(f"Could not retrieve namespaces from `{context}`. Check connectivity, authentication, and RBAC. No stale namespace list will be shown.\n\n{exc}")
-        st.stop()
+        return
     if not namespaces:
         st.warning(f"The API returned no namespaces for context `{context}`.")
-        st.stop()
+        return
 
     options = ["All namespaces"] + namespaces
     current = st.session_state.get(namespace_key, "All namespaces")
@@ -613,7 +648,7 @@ def main():
         )
     with refresh_col:
         st.markdown("<div style='height:29px'></div>", unsafe_allow_html=True)
-        refresh = st.button("↻ Refresh", use_container_width=True, help="Fetch the namespace list from the selected cluster again.")
+        refresh = st.button("↻ Refresh namespaces", use_container_width=True, key=f"refresh::{source_id}::{context}")
     if refresh:
         try:
             namespaces = get_namespaces(kubeconfig, context)
@@ -624,11 +659,11 @@ def main():
             st.rerun()
         except RuntimeError as exc:
             st.error(f"Namespace refresh failed: {exc}")
-            st.stop()
+            return
 
     namespace_filter = None if namespace == "All namespaces" else namespace
     st.caption(f"**Scope:** `{context}` · `{kubeconfig.name}` · `{namespace}` · {len(namespaces)} namespaces discovered")
-    run_scan = st.button("▶  Run incident scan", type="primary", use_container_width=True)
+    run_scan = st.button("▶ Run incident scan", type="primary", use_container_width=True)
 
     if run_scan:
         summary = {"context": context, "file": kubeconfig.name}
@@ -645,9 +680,10 @@ def main():
             findings = []
             progress.progress(100, text="Scan failed")
         st.session_state["last_scan"] = {
-            "context": context, "kubeconfig": str(kubeconfig), "namespace": namespace_filter,
-            "findings": findings, "summaries": summaries, "config_dir": str(config_dir),
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "source_id": source_id, "source_label": source_label,
+            "context": context, "kubeconfig_name": kubeconfig.name,
+            "namespace": namespace_filter, "findings": findings, "summaries": summaries,
+            "config_dir": source_label,
         }
 
     result = st.session_state.get("last_scan")
@@ -655,8 +691,9 @@ def main():
         st.markdown("### Ready to scan")
         st.caption("Choose a cluster and namespace, then run the scan. Namespace choices are loaded live from the selected cluster.")
         return
-    if result["context"] != context or result["kubeconfig"] != str(kubeconfig) or result["namespace"] != namespace_filter:
-        st.warning("Your selection has changed. Run a new scan to display results for the current scope.")
+    if (result.get("source_id") != source_id or result["context"] != context
+            or result.get("kubeconfig_name") != kubeconfig.name or result["namespace"] != namespace_filter):
+        st.warning("Your selection or kubeconfig source has changed. Run a new scan to display results for the current scope.")
         return
     errors = [item for item in result["summaries"] if item.get("result") == "ERROR"]
     if errors:
@@ -668,16 +705,17 @@ def main():
     summary = result["summaries"][0]
     st.divider()
     st.subheader("Scan overview")
-    overview = [{"Resource type": "Pods", "Count": summary["counts"].get("pods", 0)},
-                {"Resource type": "Events", "Count": summary["counts"].get("events", 0)},
-                {"Resource type": "Nodes", "Count": summary["counts"].get("nodes", 0)},
-                {"Resource type": "Persistent volume claims", "Count": summary["counts"].get("PVCs", 0)}]
+    overview = [
+        {"Resource type": "Pods", "Count": summary["counts"].get("pods", 0)},
+        {"Resource type": "Events", "Count": summary["counts"].get("events", 0)},
+        {"Resource type": "Nodes", "Count": summary["counts"].get("nodes", 0)},
+        {"Resource type": "Persistent volume claims", "Count": summary["counts"].get("PVCs", 0)},
+    ]
     st.dataframe(overview, hide_index=True, use_container_width=True, column_config={"Count": st.column_config.NumberColumn(format="%d")})
 
     st.subheader("Findings by severity")
     counts = severity_counts(findings)
-    severity_rows = [{"Severity": severity, "Findings": counts[severity], "Priority": "Immediate attention" if severity == "CRITICAL" else "High priority" if severity == "HIGH" else "Review" if severity == "MEDIUM" else "Monitor" if severity == "LOW" else "Informational"}
-                     for severity in SEVERITY_ORDER]
+    severity_rows = [{"Severity": severity, "Findings": counts[severity], "Priority": "Immediate attention" if severity == "CRITICAL" else "High priority" if severity == "HIGH" else "Review" if severity == "MEDIUM" else "Monitor" if severity == "LOW" else "Informational"} for severity in SEVERITY_ORDER]
     st.dataframe(severity_rows, hide_index=True, use_container_width=True,
                  column_config={"Severity": st.column_config.TextColumn("Severity"), "Findings": st.column_config.NumberColumn("Findings", format="%d")})
 
@@ -686,14 +724,14 @@ def main():
         st.success("No findings matched the current checks. This does not guarantee cluster health.")
     else:
         ordered = sorted(findings, key=lambda item: (SEVERITY_ORDER.get(item.get("severity", "INFO"), 99), item.get("namespace", "-"), item.get("resource", "-")))
-        filter_col, sort_col = st.columns([2, 2])
+        filter_col, search_col = st.columns([2, 2])
         with filter_col:
             severity_filter = st.multiselect("Filter by severity", list(SEVERITY_ORDER), default=[s for s in SEVERITY_ORDER if counts[s] > 0])
-        with sort_col:
+        with search_col:
             search = st.text_input("Search findings", placeholder="Issue, namespace, resource…")
         visible = [item for item in ordered if item.get("severity") in severity_filter and search.casefold() in " ".join(str(item.get(k, "")) for k in ("issue", "namespace", "resource", "evidence", "action")).casefold()]
         st.caption(f"Showing {len(visible)} of {len(findings)} findings")
-        for index, item in enumerate(visible, 1):
+        for item in visible:
             sev = item.get("severity", "INFO")
             with st.container(border=True):
                 head_col, sev_col = st.columns([6, 1.2])
@@ -710,23 +748,80 @@ def main():
 
     report = make_report(findings, result["summaries"], Path(result["config_dir"]), result["namespace"])
     st.divider()
-    download_col, save_col = st.columns(2)
     report_name = f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}.md"
-    with download_col:
-        st.download_button("⬇ Download Markdown report", data=report, file_name=report_name,
-                           mime="text/markdown", use_container_width=True)
-    with save_col:
-        if st.button("💾 Save report locally", use_container_width=True,
-                      help="Writes the report to the reports/ folder beside this Python file on this machine."):
-            try:
-                DEFAULT_REPORT_DIR.mkdir(parents=True, exist_ok=True)
-                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                report_path = DEFAULT_REPORT_DIR / f"kubetriage-{context}-{namespace_filter or 'all'}-{stamp}.md"
-                report_path.write_text(report, encoding="utf-8")
-                st.success(f"Report saved to `{report_path}`")
-            except OSError as exc:
-                st.error(f"Could not save report: {exc}")
+    st.download_button("⬇ Download Markdown report", data=report, file_name=report_name,
+                       mime="text/markdown", use_container_width=True)
     st.caption("Heuristic diagnostics only. Validate findings before taking action. No cluster resources were changed.")
+
+
+def main():
+    import streamlit as st
+
+    st.set_page_config(page_title="KubeTriage", page_icon="🩺", layout="wide")
+    st.markdown("""
+    <style>
+      .block-container {padding-top: 1.7rem; padding-bottom: 2.5rem; max-width: 1500px;}
+      [data-testid="stMetric"] {background: rgba(128,128,128,.08); border: 1px solid rgba(128,128,128,.22); padding: 14px 16px; border-radius: 12px;}
+      div[data-testid="stExpander"] {border-radius: 10px; border: 1px solid rgba(128,128,128,.25);}
+      .kt-subtitle {color: #9aa4b2; margin-top: -12px; margin-bottom: 18px;}
+      div[data-testid="stDataFrame"] {border: 1px solid rgba(128,128,128,.2); border-radius: 8px; overflow: hidden;}
+    </style>
+    """, unsafe_allow_html=True)
+
+    with st.sidebar:
+        st.title("⚙️ Configuration")
+        source_mode = st.radio("Kubeconfig source", ["Upload kubeconfig", "Use local directory"], index=0,
+                               help="Upload one or more self-contained kubeconfig YAML files, or use a local directory when running KubeTriage on your own machine.")
+        uploads = []
+        config_dir_text = ""
+        if source_mode == "Upload kubeconfig":
+            uploads = st.file_uploader("Upload kubeconfig YAML file(s)", type=["yaml", "yml"], accept_multiple_files=True,
+                                       help="Files are used temporarily for this Streamlit session. Upload only kubeconfigs you are authorized to use.") or []
+            st.warning("Security: uploaded kubeconfigs contain cluster credentials and are sent to the server running this app. Use only over HTTPS on a trusted, access-controlled deployment. Exec plugins and external credential files are rejected.", icon="🔐")
+        else:
+            config_dir_text = st.text_input("Kubeconfig directory", value=os.environ.get("KUBETRIAGE_CONFIG_DIR", str(DEFAULT_CONFIG_DIR)),
+                                            help="Directory containing YAML kubeconfig files on the machine running KubeTriage.")
+        max_events = st.number_input("Maximum event findings", min_value=1, max_value=200, value=30, step=1,
+                                     help="Caps the number of distinct event-based findings per scan; pod, node, and PVC checks remain independent.")
+        with st.expander("What does this setting do?", expanded=False):
+            st.write("Maximum event findings limits noisy/repeated event-based findings so one scan stays readable.")
+        st.divider()
+        st.markdown("**Scan safeguards**")
+        st.caption("✓ Read-only Kubernetes API queries")
+        st.caption("✓ No resource changes or deletions")
+        st.caption("✓ Namespace list fetched live from selected cluster")
+
+    st.title("🩺 KubeTriage")
+    st.markdown('<div class="kt-subtitle">Kubernetes incident triage · multi-cluster · read-only</div>', unsafe_allow_html=True)
+    st.info("Select a cluster and namespace to inspect pod health, warning events, node conditions, and persistent volume claims. KubeTriage does not modify cluster resources.", icon="🛡️")
+
+    if source_mode == "Upload kubeconfig":
+        if not uploads:
+            st.markdown("### Connect your cluster")
+            st.caption("Upload one or more kubeconfig YAML files in the sidebar to discover their contexts and namespaces.")
+            return
+        # Fingerprint content for stable session-state identity; never use user filenames as paths.
+        digest = hashlib.sha256()
+        for upload in uploads:
+            digest.update(upload.name.encode("utf-8", errors="replace"))
+            digest.update(upload.getvalue())
+        source_id = "upload-" + digest.hexdigest()[:16]
+        source_label = "uploaded kubeconfigs (temporary files; not intentionally persisted)"
+        try:
+            with tempfile.TemporaryDirectory(prefix="kubetriage-upload-") as temp_dir:
+                config_dir = Path(temp_dir)
+                _write_uploaded_kubeconfigs(uploads, config_dir)
+                _render_dashboard(st, config_dir, source_id, source_label, int(max_events))
+        except RuntimeError as exc:
+            st.error(f"Could not use uploaded kubeconfig: {exc}")
+        return
+
+    config_dir = Path(config_dir_text).expanduser().resolve()
+    if not config_dir.is_dir():
+        st.error(f"Kubeconfig directory does not exist: `{config_dir}`")
+        return
+    source_id = "local-" + hashlib.sha256(str(config_dir).encode()).hexdigest()[:16]
+    _render_dashboard(st, config_dir, source_id, str(config_dir), int(max_events))
 
 
 def build_cli_parser():

@@ -5,11 +5,14 @@
 
 import argparse
 import json
+import os
+import platform
 import shutil
 import subprocess
 import sys
 import tempfile
 import hashlib
+import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +20,51 @@ from pathlib import Path
 DEFAULT_CONFIG_DIR = Path.home() / "Downloads" / "Duplo Kube Configs"
 CONFIG_EXTENSIONS = {".yaml", ".yml"}
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+KUBECTL_FALLBACK_VERSION = "v1.30.0"
+
+
+def ensure_kubectl():
+    """Return True if kubectl is usable, downloading the official binary if missing.
+
+    Hosted environments (e.g. Streamlit Cloud) don't ship kubectl. The binary is
+    fetched from dl.k8s.io, verified against its published SHA-256, cached in a
+    temp dir, and that dir is added to PATH for subprocess calls.
+    """
+    if shutil.which("kubectl"):
+        return True
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
+    if system not in ("linux", "darwin") or not arch:
+        return False
+    bin_dir = Path(tempfile.gettempdir()) / "kubetriage-bin"
+    target = bin_dir / "kubectl"
+    if not target.exists():
+        try:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                with urllib.request.urlopen("https://dl.k8s.io/release/stable.txt", timeout=15) as r:
+                    version = r.read().decode().strip()
+                if not version.startswith("v"):
+                    version = KUBECTL_FALLBACK_VERSION
+            except Exception:
+                version = KUBECTL_FALLBACK_VERSION
+            base = f"https://dl.k8s.io/release/{version}/bin/{system}/{arch}/kubectl"
+            with urllib.request.urlopen(base, timeout=120) as r:
+                data = r.read()
+            with urllib.request.urlopen(base + ".sha256", timeout=15) as r:
+                expected = r.read().decode().split()[0]
+            if hashlib.sha256(data).hexdigest() != expected:
+                return False
+            tmp = target.with_suffix(".part")
+            tmp.write_bytes(data)
+            tmp.chmod(0o755)
+            tmp.replace(target)
+        except Exception as exc:
+            print(f"WARNING: could not download kubectl: {exc}", file=sys.stderr)
+            return False
+    os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+    return bool(shutil.which("kubectl"))
 
 
 def run_command(command, timeout=45):
@@ -479,7 +527,7 @@ def severity_counts(findings: list[dict]):
 def run_cli(args):
     """Keep the original command-line workflow available alongside the UI."""
     config_dir = Path(args.config_dir).expanduser().resolve()
-    if not shutil.which("kubectl"):
+    if not ensure_kubectl():
         print("ERROR: kubectl was not found in PATH.", file=sys.stderr)
         return 2
     try:
@@ -598,8 +646,10 @@ def _write_uploaded_kubeconfigs(uploaded_files, destination: Path):
 def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, max_events: int):
     """Render cluster selection and scan results below the single app header."""
 
-    if not shutil.which("kubectl"):
-        st.error("`kubectl` was not found on the application server. Install/configure kubectl before scanning.")
+    with st.spinner("Checking for kubectl (downloading it on first use)…"):
+        kubectl_ok = ensure_kubectl()
+    if not kubectl_ok:
+        st.error("`kubectl` was not found and could not be downloaded automatically (no outbound access to dl.k8s.io, or unsupported platform). Install kubectl on the server.")
         return
     try:
         contexts = get_contexts(config_dir)

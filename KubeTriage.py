@@ -398,11 +398,14 @@ def analyze_pvcs(pvcs, findings, cluster, namespace_filter=None):
 def scan_cluster(kubeconfig, context, namespace, max_events):
     findings = []
     counts = {}
+    # Query only the selected namespace (also works with namespace-scoped RBAC);
+    # fall back to all namespaces when none is selected. Nodes are cluster-scoped.
+    scope = ["-n", namespace] if namespace else ["-A"]
     resources = [
-        ("pods", ["get", "pods", "-A", "-o", "json"]),
-        ("events", ["get", "events", "-A", "-o", "json"]),
+        ("pods", ["get", "pods", *scope, "-o", "json"]),
+        ("events", ["get", "events", *scope, "-o", "json"]),
         ("nodes", ["get", "nodes", "-o", "json"]),
-        ("PVCs", ["get", "pvc", "-A", "-o", "json"]),
+        ("PVCs", ["get", "pvc", *scope, "-o", "json"]),
     ]
     data = {}
     for key, command in resources:
@@ -754,7 +757,7 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
     overview = [
         {"Resource type": "Pods", "Count": summary["counts"].get("pods", 0)},
         {"Resource type": "Events", "Count": summary["counts"].get("events", 0)},
-        {"Resource type": "Nodes", "Count": summary["counts"].get("nodes", 0)},
+        {"Resource type": "Nodes (cluster-wide)", "Count": summary["counts"].get("nodes", 0)},
         {"Resource type": "Persistent volume claims", "Count": summary["counts"].get("PVCs", 0)},
     ]
     st.dataframe(overview, hide_index=True, use_container_width=True, column_config={"Count": st.column_config.NumberColumn(format="%d")})

@@ -4,6 +4,7 @@
 # CLI mode: python3 KubeTriage.py --scan CONTEXT --namespace NAMESPACE --report reports/report.md
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -417,7 +418,12 @@ def analyze_pvcs(pvcs, findings, cluster, namespace_filter=None):
             )
 
 
-def scan_cluster(kubeconfig, context, namespace, max_events):
+def scan_cluster(kubeconfig, context, namespace, max_events, progress=None):
+    """Scan one context. ``progress(fraction, text)`` is optional (used by the UI)."""
+    def report(fraction, text):
+        if progress:
+            progress(fraction, text)
+
     findings = []
     counts = {}
     warnings = []
@@ -431,6 +437,8 @@ def scan_cluster(kubeconfig, context, namespace, max_events):
         ("PVCs", ["get", "pvc", *scope, "-o", "json"]),
     ]
     data = {}
+    done = 0
+    report(0.05, "Connecting to the cluster API…")
     with ThreadPoolExecutor(max_workers=4) as executor:
         future_map = {
             executor.submit(run_kubectl, kubeconfig, context, command): key
@@ -438,6 +446,8 @@ def scan_cluster(kubeconfig, context, namespace, max_events):
         }
         for future in as_completed(future_map):
             key = future_map[future]
+            done += 1
+            report(0.05 + 0.65 * done / len(resources), f"Fetched {key} ({done} of {len(resources)})")
             try:
                 data[key] = future.result()
                 counts[key] = len(data[key].get("items", []))
@@ -453,6 +463,7 @@ def scan_cluster(kubeconfig, context, namespace, max_events):
     # Enrich container waiting states with relevant pod event messages. The status
     # may only say "Back-off pulling image", while the event contains the useful
     # registry response such as "manifest not found" or "unauthorized".
+    report(0.75, "Correlating events with pods…")
     event_messages = {}
     for event in data["events"].get("items", []):
         involved = event.get("involvedObject", {}) or {}
@@ -479,10 +490,13 @@ def scan_cluster(kubeconfig, context, namespace, max_events):
                         part for part in (current_message, selected_evidence) if part
                     )
 
+    report(0.85, "Analyzing pods and events…")
     analyze_pods(data["pods"], findings, context, namespace)
     analyze_events(data["events"], findings, context, namespace, max_events)
+    report(0.95, "Checking nodes and volumes…")
     analyze_nodes(data["nodes"], findings, context)
     analyze_pvcs(data["PVCs"], findings, context, namespace)
+    report(1.0, "Scan complete")
     return findings, counts, warnings
 
 
@@ -680,15 +694,50 @@ def _write_uploaded_kubeconfigs(uploaded_files, destination: Path):
     return paths
 
 
+_UPLOAD_DIRS = []
+
+
+def _cleanup_upload_dirs():
+    for path in _UPLOAD_DIRS:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(_cleanup_upload_dirs)
+
+
+def _upload_dir(st, uploads, source_id: str) -> Path:
+    """Validate and write uploads once; reuse the same private dir on every rerun.
+
+    A stable path keeps the context/namespace caches valid, so widget
+    interactions no longer re-run kubectl.
+    """
+    store = st.session_state.setdefault("_upload_dirs", {})
+    existing = store.get(source_id)
+    if existing and Path(existing).is_dir():
+        return Path(existing)
+    for old in list(store.values()):
+        shutil.rmtree(old, ignore_errors=True)
+    store.clear()
+    temp_dir = tempfile.mkdtemp(prefix="kubetriage-upload-")
+    try:
+        _write_uploaded_kubeconfigs(uploads, Path(temp_dir))
+    except RuntimeError:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+    _UPLOAD_DIRS.append(temp_dir)
+    store[source_id] = temp_dir
+    return Path(temp_dir)
+
+
 def _cached_contexts(st, config_dir_str: str):
-    @st.cache_data(ttl=60, show_spinner=False)
+    @st.cache_data(ttl=300, show_spinner="Discovering clusters in your kubeconfig…")
     def _load(path_str: str):
         return [(str(p), c) for p, c in get_contexts(Path(path_str))]
     return [(Path(p), c) for p, c in _load(config_dir_str)]
 
 
 def _cached_namespaces(st, kubeconfig_str: str, context: str):
-    @st.cache_data(ttl=60, show_spinner=False)
+    @st.cache_data(ttl=300, show_spinner="Loading namespaces from the cluster…")
     def _load(kc_str: str, ctx: str):
         return get_namespaces(Path(kc_str), ctx)
     return _load(kubeconfig_str, context)
@@ -697,8 +746,11 @@ def _cached_namespaces(st, kubeconfig_str: str, context: str):
 def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, max_events: int):
     """Render cluster selection and scan results below the single app header."""
 
-    with st.spinner("Checking for kubectl (downloading it on first use)…"):
-        kubectl_ok = ensure_kubectl()
+    if shutil.which("kubectl"):
+        kubectl_ok = True
+    else:
+        with st.spinner("Preparing kubectl (one-time download)…"):
+            kubectl_ok = ensure_kubectl()
     if not kubectl_ok:
         st.error("`kubectl` was not found and could not be downloaded automatically (no outbound access to dl.k8s.io, or unsupported platform). Install kubectl on the server.")
         return
@@ -753,8 +805,7 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
             options = ["All namespaces"] + namespaces
             if st.session_state.get(namespace_key) not in options:
                 st.session_state[namespace_key] = "All namespaces"
-            st.success(f"Refreshed: {len(namespaces)} namespace(s) found.")
-            st.rerun()
+            st.toast(f"Refreshed: {len(namespaces)} namespace(s) found.", icon="✅")
         except RuntimeError as exc:
             st.error(f"Namespace refresh failed: {exc}")
             return
@@ -765,18 +816,22 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
 
     if run_scan:
         summary = {"context": context, "file": kubeconfig.name}
-        progress = st.progress(0, text="Starting read-only scan…")
+        slot = st.empty()
+        bar = slot.progress(0, text="Starting read-only scan…")
+
+        def on_progress(fraction, text):
+            bar.progress(min(max(fraction, 0.0), 1.0), text=text)
+
         try:
-            progress.progress(20, text="Reading pods, events, nodes, and PVCs in parallel…")
-            findings, counts, scan_warnings = scan_cluster(kubeconfig, context, namespace_filter, max(1, int(max_events)))
+            findings, counts, scan_warnings = scan_cluster(
+                kubeconfig, context, namespace_filter, max(1, int(max_events)), progress=on_progress)
             summary.update({"result": "OK", "counts": counts, "warnings": scan_warnings})
             summaries = [summary]
-            progress.progress(100, text="Scan complete")
         except RuntimeError as exc:
             summary.update({"result": "ERROR", "error": str(exc)})
             summaries = [summary]
             findings = []
-            progress.progress(100, text="Scan failed")
+        slot.empty()
         st.session_state["last_scan"] = {
             "source_id": source_id, "source_label": source_label,
             "context": context, "kubeconfig_name": kubeconfig.name,
@@ -862,12 +917,12 @@ def main():
         source_id = "upload-" + digest.hexdigest()[:16]
         source_label = "uploaded kubeconfigs (temporary files; not intentionally persisted)"
         try:
-            with tempfile.TemporaryDirectory(prefix="kubetriage-upload-") as temp_dir:
-                config_dir = Path(temp_dir)
-                _write_uploaded_kubeconfigs(uploads, config_dir)
-                _render_dashboard(st, config_dir, source_id, source_label, int(max_events))
+            config_dir = _upload_dir(st, uploads, source_id)
         except RuntimeError as exc:
             st.error(f"Could not use uploaded kubeconfig: {exc}")
+            kt_ui.render_footer(st)
+            return
+        _render_dashboard(st, config_dir, source_id, source_label, int(max_events))
         kt_ui.render_footer(st)
         return
 

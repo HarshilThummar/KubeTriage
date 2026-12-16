@@ -87,10 +87,14 @@ hr{border-color:var(--line)!important;}
 .kt-top{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 18px;margin-bottom:14px;
   border:1px solid var(--line);border-radius:16px;background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,.02));backdrop-filter:blur(10px);}
 .kt-brand{display:flex;align-items:center;gap:12px;}
-.kt-logo{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,var(--a1),var(--a2));display:grid;place-items:center;
-  box-shadow:0 6px 22px rgba(45,212,191,.28);position:relative;}
-.kt-logo:before{content:"";width:16px;height:16px;border:3px solid #061018;border-radius:50%;border-top-color:transparent;transform:rotate(-30deg);}
-.kt-logo:after{content:"";position:absolute;width:5px;height:5px;border-radius:50%;background:#061018;}
+.kt-logo{display:grid;place-items:center;filter:drop-shadow(0 6px 16px rgba(45,212,191,.35));}
+.kt-logo svg{animation:kt-pop .6s cubic-bezier(.2,.9,.3,1.2) both, kt-glow 3.2s ease-in-out 1s infinite;}
+.kt-logo .kt-pulse{stroke-dasharray:100;stroke-dashoffset:100;animation:kt-draw 1.1s ease-out .35s forwards, kt-beat 3.2s ease-in-out 1.5s infinite;}
+@keyframes kt-pop{from{transform:scale(.6) rotate(-12deg);opacity:0}to{transform:none;opacity:1}}
+@keyframes kt-draw{to{stroke-dashoffset:0}}
+@keyframes kt-beat{0%,100%{opacity:1}50%{opacity:.55}}
+@keyframes kt-glow{0%,100%{filter:drop-shadow(0 0 0 rgba(45,212,191,0))}50%{filter:drop-shadow(0 0 9px rgba(45,212,191,.75))}}
+@media (prefers-reduced-motion:reduce){.kt-logo svg,.kt-logo .kt-pulse{animation:none;stroke-dashoffset:0}}
 .kt-name{font-weight:800;font-size:1.15rem;line-height:1.1;letter-spacing:-.02em;}
 .kt-name b{background:linear-gradient(90deg,var(--a1),var(--a2));-webkit-background-clip:text;background-clip:text;color:transparent;}
 .kt-tag{font-size:.74rem;color:var(--muted);margin-top:2px;}
@@ -177,6 +181,32 @@ hr{border-color:var(--line)!important;}
 .kt-empty b{display:block;color:var(--a1);font-size:1.1rem;margin-bottom:6px;}
 .kt-footer{text-align:center;color:#59627a;font-size:.75rem;margin-top:44px;letter-spacing:.04em;}
 
+
+.kt-scope-h{display:flex;align-items:center;justify-content:space-between;margin:4px 0 10px 0;}
+.kt-scope-h b{font-size:1.05rem;letter-spacing:-.01em;} .kt-scope-h span{font-size:.78rem;color:#8b94a9;}
+.kt-fix{padding:18px 22px;border-radius:16px;border:1px solid rgba(244,63,94,.28);margin-bottom:20px;
+  background:linear-gradient(135deg,rgba(244,63,94,.09),rgba(139,92,246,.05));}
+.kt-fix h5{margin:0 0 12px 0;font-size:.72rem;letter-spacing:.14em;text-transform:uppercase;color:#fda4af;font-weight:700;}
+.kt-fix-i{display:flex;gap:12px;align-items:center;padding:9px 0;border-top:1px solid rgba(255,255,255,.07);}
+.kt-fix-n{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:.72rem;font-weight:800;color:var(--sev);
+  background:color-mix(in srgb, var(--sev) 15%, transparent);border:1px solid color-mix(in srgb, var(--sev) 40%, transparent);flex:none;}
+.kt-fix-i b{font-size:.9rem;font-weight:600;}
+.kt-fix-i code{font-family:'JetBrains Mono',monospace;font-size:.72rem;color:#8b94a9;margin-left:8px;background:none;}
+.kt-hot{display:grid;grid-template-columns:150px 1fr 34px;gap:12px;align-items:center;padding:7px 0;font-size:.82rem;}
+.kt-hot code{font-family:'JetBrains Mono',monospace;font-size:.74rem;color:#c3cbdc;background:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.kt-hot .b{display:flex;height:8px;border-radius:99px;overflow:hidden;background:rgba(255,255,255,.06);}
+.kt-hot .b i{display:block;height:100%;}
+.kt-hot em{font-style:normal;text-align:right;color:#8b94a9;font-weight:600;}
+.kt-cmd{display:block;margin-top:10px;padding:10px 12px;border-radius:10px;background:#05070d;border:1px solid rgba(45,212,191,.25);
+  font-family:'JetBrains Mono',monospace;font-size:.76rem;color:#2dd4bf;word-break:break-all;}
+.kt-cmd:before{content:"$ ";color:#8b94a9;}
+/* smooth reruns: no dimming or flashing of stale elements */
+[data-stale="true"], .stApp [data-stale="true"]{opacity:1!important;transition:none!important;}
+[data-testid="stAppViewContainer"] *{scroll-behavior:auto;}
+[data-testid="stProgress"]{margin:6px 0 14px 0;}
+[data-testid="stProgress"] div[role="progressbar"]>div{transition:width .35s ease;}
+[data-testid="stProgress"] p{font-size:.84rem;color:#b6bfd2;font-weight:500;}
+[data-testid="stStatusWidget"]{display:none;}
 @media (max-width:900px){
   .kt-grid.c4,.kt-grid.c3{grid-template-columns:1fr 1fr;} .kt-result{grid-template-columns:1fr;} .kt-kpis{grid-template-columns:1fr 1fr;}
   .kt-steps{flex-direction:column;} .kt-hero h1{font-size:2.1rem;}
@@ -193,8 +223,14 @@ def inject_css(st):
     _md(st, _CSS)
 
 
-def _logo():
-    return '<div class="kt-logo"></div>'
+def _logo(size=40):
+    return (f'<div class="kt-logo"><svg width="{size}" height="{size}" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">'
+            '<defs><linearGradient id="ktg" x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">'
+            '<stop stop-color="#2dd4bf"/><stop offset="1" stop-color="#8b5cf6"/></linearGradient></defs>'
+            '<path d="M24 3 42 13.5v21L24 45 6 34.5v-21L24 3Z" fill="url(#ktg)"/>'
+            '<path d="M24 3 42 13.5v21L24 45 6 34.5v-21L24 3Z" stroke="rgba(255,255,255,.35)" stroke-width="1"/>'
+            '<path class="kt-pulse" pathLength="100" d="M11 25h7l3.5-8 5 15 3.5-7H37" stroke="#06101a" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>'
+            '</svg></div>')
 
 
 def sidebar_brand(st):
@@ -273,6 +309,47 @@ def _inline(text):
     return re.sub(r"`([^`]+)`", r"<code>\1</code>", html.escape(str(text)))
 
 
+def _cmd_block(action):
+    m = re.search(r"`(kubectl [^`]+)`", str(action))
+    return f'<h6>Try this</h6><span class="kt-cmd">{html.escape(m.group(1))}</span>' if m else ""
+
+
+def _kind(item):
+    return str(item.get("resource", "-")).split("/")[0]
+
+
+def _fix_first(findings):
+    top = sorted((f for f in findings if f.get("severity") in ("CRITICAL", "HIGH")),
+                 key=lambda i: (SEV_ORDER.index(i["severity"]), i.get("namespace", "-")))[:3]
+    if not top:
+        return ""
+    rows = "".join(
+        f'<div class="kt-fix-i" style="--sev:{SEV_COLORS[f["severity"]]}"><span class="kt-fix-n">{n}</span>'
+        f'<div><b>{html.escape(str(f.get("issue", "")))}</b>'
+        f'<code>{html.escape(str(f.get("namespace", "-")))}/{html.escape(str(f.get("resource", "-")))}</code></div></div>'
+        for n, f in enumerate(top, 1))
+    return f'<div class="kt-fix"><h5>Fix first</h5>{rows}</div>'
+
+
+def _hotspots(findings):
+    by_ns = {}
+    for f in findings:
+        row = by_ns.setdefault(f.get("namespace", "-"), {s: 0 for s in SEV_ORDER})
+        sev = f.get("severity", "INFO")
+        row[sev] = row.get(sev, 0) + 1
+    ranked = sorted(by_ns.items(), key=lambda kv: -sum(kv[1].values()))[:8]
+    if not ranked:
+        return ""
+    peak = max(sum(v.values()) for _, v in ranked)
+    out = ""
+    for ns, v in ranked:
+        segs = "".join(f'<i style="width:{v[s] / peak * 100:.1f}%;background:{SEV_COLORS[s]}"></i>'
+                       for s in SEV_ORDER if v.get(s))
+        out += (f'<div class="kt-hot"><code>{html.escape(str(ns))}</code>'
+                f'<div class="b">{segs}</div><em>{sum(v.values())}</em></div>')
+    return out
+
+
 def _finding_card(item):
     sev = item.get("severity", "INFO")
     color = SEV_COLORS.get(sev, SEV_COLORS["INFO"])
@@ -284,6 +361,7 @@ def _finding_card(item):
         f'<code>{where}</code></div></summary><div class="kt-body">'
         f'<h6>Observed evidence</h6><pre>{e(str(item.get("evidence", "No evidence provided")))}</pre>'
         f'<h6>Recommended investigation</h6><p>{_inline(item.get("action", "Validate the resource and its recent events."))}</p>'
+        f'{_cmd_block(item.get("action", ""))}'
         "</div></details>"
     )
 
@@ -316,21 +394,35 @@ def render_results(st, d):
         segs = '<i style="width:100%;background:#2dd4bf"></i>'
     legend = "".join(f'<span style="--c:{SEV_COLORS[s]}">{s.title()}<b>{counts[s]}</b></span>' for s in SEV_ORDER)
     _md(st, f'<div class="kt-dist"><div class="kt-bar">{segs}</div><div class="kt-legend">{legend}</div></div>')
+    fix_html = _fix_first(findings)
+    if fix_html:
+        _md(st, fix_html)
 
     tab_f, tab_o, tab_e = st.tabs([f"Findings  ·  {total}", "Overview", "Export"])
     with tab_f:
         if not findings:
             _md(st, '<div class="kt-empty"><b>All clear</b>No findings matched the current checks. This does not guarantee cluster health.</div>')
         else:
-            c1, c2 = st.columns([3, 2])
+            kinds = sorted({_kind(i) for i in findings})
+            c1, c2, c3, c4 = st.columns([3, 2, 2, 2])
             with c1:
                 chosen = st.multiselect("Severity", SEV_ORDER, default=[s for s in SEV_ORDER if counts[s]], key="kt_sev_filter")
             with c2:
-                query = st.text_input("Search", placeholder="Issue, namespace, resource…", key="kt_search")
-            ordered = sorted(findings, key=lambda i: (SEV_ORDER.index(i.get("severity", "INFO")) if i.get("severity", "INFO") in SEV_ORDER else 99,
-                                                      i.get("namespace", "-"), i.get("resource", "-")))
+                kind_sel = st.multiselect("Resource type", kinds, default=kinds, key="kt_kind_filter")
+            with c3:
+                sort_by = st.selectbox("Sort by", ["Severity", "Namespace", "Resource"], key="kt_sort")
+            with c4:
+                query = st.text_input("Search", placeholder="Issue, namespace…", key="kt_search")
+
+            def sev_rank(i):
+                return SEV_ORDER.index(i.get("severity", "INFO")) if i.get("severity", "INFO") in SEV_ORDER else 99
+
+            keyf = {"Severity": lambda i: (sev_rank(i), i.get("namespace", "-"), i.get("resource", "-")),
+                    "Namespace": lambda i: (i.get("namespace", "-"), sev_rank(i), i.get("resource", "-")),
+                    "Resource": lambda i: (i.get("resource", "-"), sev_rank(i))}[sort_by]
+            ordered = sorted(findings, key=keyf)
             q = query.casefold()
-            visible = [i for i in ordered if i.get("severity") in chosen and q in " ".join(
+            visible = [i for i in ordered if i.get("severity") in chosen and _kind(i) in kind_sel and q in " ".join(
                 str(i.get(k, "")) for k in ("issue", "namespace", "resource", "evidence", "action")).casefold()]
             st.caption(f"Showing {len(visible)} of {total}")
             if visible:
@@ -338,6 +430,9 @@ def render_results(st, d):
             else:
                 _md(st, '<div class="kt-empty">No findings match the current filters.</div>')
     with tab_o:
+        hot = _hotspots(findings)
+        if hot:
+            _md(st, f'<div class="kt-sec" style="margin-top:6px">Namespace hotspots</div><div class="kt-dist">{hot}</div>')
         a, b = st.columns(2)
         with a:
             st.dataframe([{"Resource": k, "Scanned": str(v)} for k, v in [("Pods", rc.get("pods", 0)), ("Events", rc.get("events", 0)),

@@ -1,0 +1,111 @@
+"""Slack / Teams / email notifications with severity thresholds. Stdlib only."""
+import json
+import os
+import smtplib
+import ssl
+import urllib.request
+from email.message import EmailMessage
+from urllib.parse import urlparse
+
+SEV_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+
+
+def _meets(item, threshold):
+    return SEV_RANK.get(str(item.get("severity", "")).upper(), 0) >= SEV_RANK.get(threshold.upper(), 4)
+
+
+def alert_items(findings, threshold="CRITICAL", only_new=False):
+    """Findings at/above threshold; with only_new, restricted to status == 'new' (avoids repeat spam)."""
+    return [f for f in findings if _meets(f, threshold) and (not only_new or f.get("status") == "new")]
+
+
+def build_summary(findings, scope, threshold="CRITICAL", diff=None, only_new=False, limit=10):
+    """Short text with titles/severity/resources only - no evidence, logs or secrets."""
+    hits = alert_items(findings, threshold, only_new)
+    counts = {}
+    for f in findings:
+        counts[f.get("severity", "INFO")] = counts.get(f.get("severity", "INFO"), 0) + 1
+    head = ", ".join(f"{counts[s]} {s}" for s in SEV_RANK if counts.get(s)) or "no findings"
+    lines = [f"KubeTriage alert - {scope}", f"Totals: {head}"]
+    if diff:
+        lines.append(f"Since last scan: {len(diff['new'])} new, {len(diff['resolved'])} resolved, "
+                     f"{len(diff['persisting'])} persisting")
+    lines.append(f"{len(hits)} finding(s) at {threshold.upper()} or above:")
+    for f in sorted(hits, key=lambda x: -SEV_RANK.get(str(x.get("severity")).upper(), 0))[:limit]:
+        where = f"{f.get('cluster', '')}/{f.get('namespace', '')}".strip("/")
+        lines.append(f"- [{f.get('severity')}] {f.get('issue')} - {f.get('resource')} ({where})")
+    if len(hits) > limit:
+        lines.append(f"...and {len(hits) - limit} more")
+    return "\n".join(lines)
+
+
+def _post_json(url, payload, timeout=15):
+    if urlparse(url).scheme != "https":
+        raise ValueError("Webhook URL must use https://")
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - https enforced above
+        return resp.status
+
+
+def _post(url, payload, allow_http=False, timeout=15):
+    # allow_http exists only so tests can target a local mock server.
+    if allow_http and urlparse(url).scheme == "http":
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            return resp.status
+    return _post_json(url, payload, timeout)
+
+
+def send_slack(url, text, **kw):
+    return _post(url, {"text": text}, **kw)
+
+
+def send_teams(url, text, **kw):
+    """Classic Teams connectors accept {"text"}. Newer Workflows webhooks may require an
+    Adaptive Card payload; this sends a minimal message card that both generally accept."""
+    card = {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard",
+                        "version": "1.4", "body": [{"type": "TextBlock", "text": text, "wrap": True}]}}],
+            "text": text}
+    return _post(url, card, **kw)
+
+
+def send_email(subject, text, to, host=None, port=None, user=None, password=None, sender=None, timeout=20):
+    """SMTP with STARTTLS. Settings fall back to KUBETRIAGE_SMTP_HOST/PORT/USER/PASSWORD/FROM."""
+    host = host or os.environ.get("KUBETRIAGE_SMTP_HOST")
+    if not host:
+        raise ValueError("SMTP host not set (KUBETRIAGE_SMTP_HOST)")
+    port = int(port or os.environ.get("KUBETRIAGE_SMTP_PORT", 587))
+    user = user or os.environ.get("KUBETRIAGE_SMTP_USER")
+    password = password or os.environ.get("KUBETRIAGE_SMTP_PASSWORD")
+    sender = sender or os.environ.get("KUBETRIAGE_SMTP_FROM") or user or "kubetriage@localhost"
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, sender, to
+    msg.set_content(text)
+    with smtplib.SMTP(host, port, timeout=timeout) as smtp:
+        if os.environ.get("KUBETRIAGE_SMTP_STARTTLS", "1") != "0":
+            smtp.starttls(context=ssl.create_default_context())
+        if user and password:
+            smtp.login(user, password)
+        smtp.send_message(msg)
+
+
+def notify(text, slack=None, teams=None, email_to=None, subject="KubeTriage alert", **kw):
+    """Send to every configured channel; returns {channel: 'ok' | 'error: ...'}."""
+    results = {}
+    for name, fn, arg in (("slack", send_slack, slack), ("teams", send_teams, teams)):
+        if arg:
+            try:
+                fn(arg, text, **kw)
+                results[name] = "ok"
+            except Exception as exc:  # noqa: BLE001
+                results[name] = f"error: {type(exc).__name__}"
+    if email_to:
+        try:
+            send_email(subject, text, email_to)
+            results["email"] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            results["email"] = f"error: {type(exc).__name__}: {exc}"
+    return results

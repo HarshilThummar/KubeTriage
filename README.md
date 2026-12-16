@@ -80,6 +80,25 @@ python3 KubeTriage.py --config-dir "$HOME/.kube" --scan all
 
 By default, KubeTriage looks for YAML kubeconfig files in `~/Downloads/Duplo Kube Configs`. Override it with `--config-dir` or the `KUBETRIAGE_CONFIG_DIR` environment variable.
 
+## History, incidents, alerts, AI and runbooks
+
+- **Scan history and diffs** - every scan is saved to a local SQLite file (`~/.kubetriage/history.db`, or `$KUBETRIAGE_DB` / `--history-db`; `--no-history` disables). Findings show **new / resolved / persisting** since the previous scan of the same scope. Stored findings keep their evidence and masked logs, so resolved items stay inspectable after the pod is gone. History is not updated if any cluster failed to scan. Last 200 scans per scope are kept.
+- **Incidents** - symptoms with the same issue and the same image, workload or namespace are grouped (e.g. 10 pods failing on one bad image). This is a heuristic, not proof of one root cause.
+- **Runbooks** - each finding gets built-in diagnostic steps and a rollback path. Add your own in `~/.kubetriage/rules.yaml` (or `$KUBETRIAGE_RULES` / `--rules`):
+
+  ```yaml
+  - issue: "restarting"        # regexes: issue, namespace, resource, cluster
+    namespace: "^payments$"
+    severity: CRITICAL          # optional override
+    runbook: {title: Payments crashloop, steps: ["Page payments on-call"], rollback: ["helm rollback payments"]}
+  - namespace: "^sandbox$"
+    ignore: true                # hide matching findings
+  ```
+- **Notifications** - the UI has a *Send alert summary* panel. For scheduled scans use the CLI:
+  `python KubeTriage.py --scan all --watch 300 --alert-on CRITICAL --notify-slack https://hooks.slack.com/... [--notify-teams URL] [--notify-email you@example.com]`.
+  Webhooks must be `https`; they can also come from `KUBETRIAGE_SLACK_WEBHOOK` / `KUBETRIAGE_TEAMS_WEBHOOK`. Email uses `KUBETRIAGE_SMTP_HOST/PORT/USER/PASSWORD/FROM` with STARTTLS. Alerts contain titles, severities and resource names only, and fire only for *new* findings unless `--alert-repeat` is set. Newer Teams "Workflows" webhooks may need adjustment; untested against real Teams.
+- **AI explanations (opt-in)** - OpenAI, Anthropic or Ollama / OpenAI-compatible endpoints. Nothing is sent until you enable it and click Explain; cluster/namespace/resource names are tokenised first, logs are never sent, and the exact prompt is previewed. Keys come from `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` or a session-only field.
+
 ## Hosting
 
 KubeTriage can be hosted (for example on Streamlit Community Cloud), with these caveats:

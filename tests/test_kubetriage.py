@@ -52,7 +52,7 @@ class TestKubeTriageAnalyzers(unittest.TestCase):
             findings, counts, warnings = kt.scan_cluster("kc.yaml", "ctx", "ns1", 30)
 
         self.assertEqual(findings, [])
-        self.assertEqual(counts["nodes"], "skipped (RBAC)")
+        self.assertEqual(counts["nodes"], "skipped (no permission)")
         self.assertEqual(len(warnings), 1)
 
     def test_validate_uploaded_kubeconfig_rejects_exec(self):

@@ -9,15 +9,21 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
+import kt_actions
+import kt_insights
+import kt_notify
+import kt_store
 import kt_ui
 
 DEFAULT_CONFIG_DIR = Path.home() / "Downloads" / "Duplo Kube Configs"
@@ -122,8 +128,8 @@ def discover_contexts(config_dir):
     return pairs
 
 
-def add_finding(findings, cluster, namespace, resource, severity, issue, evidence, action):
-    findings.append({
+def add_finding(findings, cluster, namespace, resource, severity, issue, evidence, action, extra=None):
+    finding = {
         "cluster": cluster,
         "severity": severity,
         "namespace": namespace or "-",
@@ -131,7 +137,41 @@ def add_finding(findings, cluster, namespace, resource, severity, issue, evidenc
         "issue": issue,
         "evidence": evidence,
         "action": action,
-    })
+    }
+    if extra:
+        finding.update(extra)
+    findings.append(finding)
+
+
+_SECRET_KV = re.compile(r"(?i)(pass(?:word|wd)?|secret|token|api[_-]?key|authorization)(\s*[=:]\s*)([^\s,;\"']+)")
+_BEARER = re.compile(r"(?i)bearer\s+[a-z0-9\-._~+/]+=*")
+_AWS_KEY = re.compile(r"AKIA[0-9A-Z]{16}")
+
+
+def mask_secrets(text):
+    text = _SECRET_KV.sub(r"\1\2***", text)
+    text = _BEARER.sub("Bearer ***", text)
+    return _AWS_KEY.sub("AKIA****************", text)
+
+
+def _parse_ts(value):
+    try:
+        return datetime.fromisoformat((value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _ago(ts):
+    if ts is None:
+        return "at an unknown time"
+    secs = int((datetime.now(timezone.utc) - ts).total_seconds())
+    if secs < 90:
+        return f"{max(secs, 0)}s ago"
+    if secs < 5400:
+        return f"{secs // 60}m ago"
+    if secs < 172800:
+        return f"{secs // 3600}h ago"
+    return f"{secs // 86400}d ago"
 
 
 def concise_event_evidence(messages, max_chars=500):
@@ -287,13 +327,15 @@ def analyze_pods(pods, findings, cluster, namespace_filter=None):
                 evidence = f"Container {item['container']}: {reason}"
                 if item.get("message"):
                     evidence += f" — {item['message']}"
-                add_finding(findings, cluster, namespace, resource, severity, issue, evidence, action)
+                add_finding(findings, cluster, namespace, resource, severity, issue, evidence, action,
+                            extra={"container": item["container"]})
 
         if oom_containers:
             add_finding(
                 findings, cluster, namespace, resource, "HIGH", "Container was terminated for using too much memory",
                 "OOMKilled was recorded for: " + ", ".join(sorted(set(oom_containers))),
-                "Check container memory requests/limits and actual usage; inspect previous logs and memory metrics."
+                "Check container memory requests/limits and actual usage; inspect previous logs and memory metrics.",
+                extra={"container": sorted(set(oom_containers))[0]},
             )
         elif restart_total >= 5 and not image_waits:
             add_finding(
@@ -418,17 +460,232 @@ def analyze_pvcs(pvcs, findings, cluster, namespace_filter=None):
             )
 
 
-def scan_cluster(kubeconfig, context, namespace, max_events, progress=None):
-    """Scan one context. ``progress(fraction, text)`` is optional (used by the UI)."""
+def analyze_deployments(deployments, findings, cluster):
+    for dep in deployments.get("items", []):
+        meta = dep.get("metadata", {})
+        ns, name = meta.get("namespace", "default"), meta.get("name", "unknown")
+        desired = (dep.get("spec") or {}).get("replicas")
+        desired = 1 if desired is None else desired
+        if desired == 0:
+            continue
+        status = dep.get("status") or {}
+        available = status.get("availableReplicas") or 0
+        conds = {c.get("type"): c for c in status.get("conditions") or []}
+        progressing = conds.get("Progressing") or {}
+        resource = f"Deployment/{name}"
+        if progressing.get("reason") == "ProgressDeadlineExceeded":
+            add_finding(findings, cluster, ns, resource, "HIGH", "Deployment rollout is stuck",
+                        progressing.get("message") or "ProgressDeadlineExceeded",
+                        f"Run `kubectl rollout status deployment/{name} -n {ns}` and `kubectl describe deployment {name} -n {ns}`; "
+                        f"if the new revision is bad, consider `kubectl rollout undo deployment/{name} -n {ns}` after confirming.")
+        elif available == 0:
+            add_finding(findings, cluster, ns, resource, "CRITICAL", "Deployment has no available replicas",
+                        f"0 of {desired} desired replicas are available.",
+                        f"Run `kubectl describe deployment {name} -n {ns}` and inspect its pods with `kubectl get pods -n {ns}`.")
+        elif available < desired:
+            add_finding(findings, cluster, ns, resource, "MEDIUM", "Deployment is below desired replicas",
+                        f"{available} of {desired} desired replicas are available.",
+                        f"Run `kubectl describe deployment {name} -n {ns}` and check pod events for the missing replicas.")
+
+
+def analyze_services(services, endpoints, findings, cluster):
+    if not endpoints.get("items"):
+        return  # endpoints unavailable: avoid false positives
+    ready = set()
+    for ep in endpoints["items"]:
+        meta = ep.get("metadata", {})
+        if any(sub.get("addresses") for sub in ep.get("subsets") or []):
+            ready.add((meta.get("namespace", "default"), meta.get("name")))
+    for svc in services.get("items", []):
+        meta, spec = svc.get("metadata", {}), svc.get("spec") or {}
+        ns, name = meta.get("namespace", "default"), meta.get("name", "unknown")
+        if spec.get("type") == "ExternalName" or not spec.get("selector"):
+            continue
+        if (ns, name) in ready:
+            continue
+        selector = ",".join(f"{k}={v}" for k, v in spec["selector"].items())
+        add_finding(findings, cluster, ns, f"Service/{name}", "HIGH", "Service has no ready endpoints",
+                    f"Selector {selector} matches no Ready pods, so traffic to this Service fails.",
+                    f"Run `kubectl get endpoints {name} -n {ns}` and `kubectl get pods -n {ns} --show-labels`; compare labels with the selector and check pod readiness.")
+
+
+def analyze_ingresses(ingresses, services, findings, cluster):
+    if not services.get("items"):
+        return
+    known = {(s.get("metadata", {}).get("namespace", "default"), s.get("metadata", {}).get("name")) for s in services["items"]}
+    for ing in ingresses.get("items", []):
+        meta, spec = ing.get("metadata", {}), ing.get("spec") or {}
+        ns, name = meta.get("namespace", "default"), meta.get("name", "unknown")
+        names = set()
+        default = ((spec.get("defaultBackend") or {}).get("service") or {}).get("name")
+        if default:
+            names.add(default)
+        for rule in spec.get("rules") or []:
+            for path in ((rule.get("http") or {}).get("paths") or []):
+                svc = ((path.get("backend") or {}).get("service") or {}).get("name")
+                if svc:
+                    names.add(svc)
+        missing = sorted(n for n in names if (ns, n) not in known)
+        if missing:
+            add_finding(findings, cluster, ns, f"Ingress/{name}", "HIGH", "Ingress references a missing Service",
+                        "Backend Service not found: " + ", ".join(missing),
+                        f"Run `kubectl describe ingress {name} -n {ns}`; fix the backend name or create the Service.")
+
+
+def analyze_hpas(hpas, findings, cluster):
+    for hpa in hpas.get("items", []):
+        meta, spec, status = hpa.get("metadata", {}), hpa.get("spec") or {}, hpa.get("status") or {}
+        ns, name = meta.get("namespace", "default"), meta.get("name", "unknown")
+        conds = {c.get("type"): c for c in status.get("conditions") or []}
+        active, limited = conds.get("ScalingActive"), conds.get("ScalingLimited")
+        if active and active.get("status") == "False":
+            add_finding(findings, cluster, ns, f"HorizontalPodAutoscaler/{name}", "MEDIUM", "HPA cannot compute scaling metrics",
+                        active.get("message") or active.get("reason") or "ScalingActive is False",
+                        f"Run `kubectl describe hpa {name} -n {ns}`; verify metrics-server and resource requests on the target pods.")
+        current, maximum = status.get("currentReplicas"), spec.get("maxReplicas")
+        if current is not None and maximum and current >= maximum and limited and limited.get("status") == "True":
+            add_finding(findings, cluster, ns, f"HorizontalPodAutoscaler/{name}", "MEDIUM", "HPA is pinned at max replicas",
+                        f"{current} of max {maximum} replicas; demand may exceed capacity.",
+                        f"Review load and consider raising maxReplicas: `kubectl describe hpa {name} -n {ns}`.")
+
+
+def analyze_jobs(jobs, findings, cluster):
+    for job in jobs.get("items", []):
+        meta, status = job.get("metadata", {}), job.get("status") or {}
+        ns, name = meta.get("namespace", "default"), meta.get("name", "unknown")
+        failed = next((c for c in status.get("conditions") or [] if c.get("type") == "Failed" and c.get("status") == "True"), None)
+        if failed:
+            add_finding(findings, cluster, ns, f"Job/{name}", "MEDIUM", "Job failed",
+                        f"{failed.get('reason', 'Failed')}: {failed.get('message', '')}".strip(),
+                        f"Run `kubectl describe job {name} -n {ns}` and `kubectl logs job/{name} -n {ns}`.")
+
+
+def analyze_pdbs(pdbs, findings, cluster):
+    for pdb in pdbs.get("items", []):
+        meta, status = pdb.get("metadata", {}), pdb.get("status") or {}
+        ns, name = meta.get("namespace", "default"), meta.get("name", "unknown")
+        if status.get("expectedPods", 0) > 0 and status.get("disruptionsAllowed", 1) == 0:
+            add_finding(findings, cluster, ns, f"PodDisruptionBudget/{name}", "LOW", "PodDisruptionBudget allows no disruptions",
+                        f"currentHealthy={status.get('currentHealthy')}, desiredHealthy={status.get('desiredHealthy')}.",
+                        "Node drains and upgrades touching these pods will block; check pod health or relax the budget.")
+
+
+REQUIRED_RESOURCES = {"pods", "events", "nodes", "PVCs"}
+OPTIONAL_RESOURCES = [
+    # (key, kubectl resource, shown in resource counts)
+    ("deployments", "deployments", True),
+    ("replicasets", "replicasets", False),
+    ("services", "services", True),
+    ("endpoints", "endpoints", False),
+    ("ingresses", "ingress", True),
+    ("HPAs", "hpa", True),
+    ("jobs", "jobs", True),
+    ("PDBs", "pdb", True),
+]
+LOG_ISSUES = {
+    "Container keeps restarting",
+    "Container has restarted repeatedly",
+    "Container was terminated for using too much memory",
+}
+MAX_LOG_PODS = 8
+
+
+def _images(rs):
+    containers = ((rs.get("spec") or {}).get("template") or {}).get("spec", {}).get("containers") or []
+    return sorted({c.get("image", "?") for c in containers})
+
+
+def correlate_changes(findings, data):
+    rs_info, by_dep = {}, {}
+    for rs in data.get("replicasets", {}).get("items", []):
+        meta = rs.get("metadata", {})
+        ns, name = meta.get("namespace", "default"), meta.get("name", "")
+        owner = next((o.get("name") for o in meta.get("ownerReferences") or [] if o.get("kind") == "Deployment"), None)
+        try:
+            rev = int((meta.get("annotations") or {}).get("deployment.kubernetes.io/revision", "0"))
+        except ValueError:
+            rev = 0
+        info = {"name": name, "dep": owner, "rev": rev, "created": _parse_ts(meta.get("creationTimestamp")), "images": _images(rs)}
+        rs_info[(ns, name)] = info
+        if owner:
+            by_dep.setdefault((ns, owner), []).append(info)
+    for infos in by_dep.values():
+        infos.sort(key=lambda i: i["rev"], reverse=True)
+    pod_rs = {}
+    for pod in data.get("pods", {}).get("items", []):
+        meta = pod.get("metadata", {})
+        owner = next((o.get("name") for o in meta.get("ownerReferences") or [] if o.get("kind") == "ReplicaSet"), None)
+        if owner:
+            pod_rs[(meta.get("namespace", "default"), meta.get("name"))] = owner
+    now = datetime.now(timezone.utc)
+    for item in findings:
+        info = None
+        if item["resource"].startswith("Pod/"):
+            rs = pod_rs.get((item["namespace"], item["resource"][4:]))
+            info = rs_info.get((item["namespace"], rs)) if rs else None
+        elif item["resource"].startswith("Deployment/"):
+            lst = by_dep.get((item["namespace"], item["resource"][11:]))
+            info = lst[0] if lst else None
+        if not info or not info["dep"] or not info["created"]:
+            continue
+        lines = [f"Deployment {info['dep']} revision {info['rev']} rolled out {_ago(info['created'])} (image: {', '.join(info['images']) or 'unknown'})"]
+        prev = next((x for x in by_dep.get((item["namespace"], info["dep"]), []) if x["rev"] < info["rev"]), None)
+        if prev and prev["images"] != info["images"]:
+            lines.append(f"Image changed from {', '.join(prev['images'])} (revision {prev['rev']}, {_ago(prev['created'])})")
+        elif prev:
+            lines.append(f"Previous revision {prev['rev']} used the same image; the change is in the pod spec or configuration")
+        item["changes"] = lines
+        if (now - info["created"]).total_seconds() < 6 * 3600:
+            item["recent_change"] = True
+
+
+def _fetch_pod_logs(kubeconfig, context, namespace, pod, container, tail=25):
+    base = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", context, "logs", pod, "-n", namespace, "--tail", str(tail)]
+    if container:
+        base += ["-c", container]
+    for extra, label in ((["--previous"], "previous container"), ([], "current container")):
+        try:
+            out = run_command(base + extra, timeout=20).strip()
+        except RuntimeError:
+            continue
+        if out:
+            return f"[{label}, last {tail} lines, secrets masked]\n" + mask_secrets(out)[-2500:]
+    return ""
+
+
+def attach_logs(kubeconfig, context, findings, report):
+    targets = {}
+    for item in findings:
+        if item["resource"].startswith("Pod/"):
+            targets.setdefault((item["namespace"], item["resource"][4:], item.get("container")), []).append(item)
+    keys = list(targets)[:MAX_LOG_PODS]
+    if not keys:
+        return
+    report(0.9, f"Collecting recent logs from {len(keys)} pod(s)...")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {pool.submit(_fetch_pod_logs, kubeconfig, context, *key): key for key in keys}
+        for future in as_completed(futures):
+            try:
+                text = future.result()
+            except Exception:
+                text = ""
+            if not text:
+                text = ("[no logs available: the pod's containers have not started (typical for Pending pods; "
+                        "see the evidence above and the describe command below), logs may have rotated, "
+                        "or RBAC may deny pods/log]")
+            for item in targets[futures[future]]:
+                item["logs"] = text
+    for key in list(targets)[MAX_LOG_PODS:]:
+        for item in targets[key]:
+            item["logs"] = f"[log collection limited to {MAX_LOG_PODS} pods per scan; run the kubectl logs command below]"
+
+
+def scan_cluster(kubeconfig, context, namespace, max_events, progress=None, with_logs=True):
     def report(fraction, text):
         if progress:
             progress(fraction, text)
 
-    findings = []
-    counts = {}
-    warnings = []
-    # Query only the selected namespace (also works with namespace-scoped RBAC);
-    # fall back to all namespaces when none is selected. Nodes are cluster-scoped.
+    findings, counts, warnings = [], {}, []
     scope = ["-n", namespace] if namespace else ["-A"]
     resources = [
         ("pods", ["get", "pods", *scope, "-o", "json"]),
@@ -436,36 +693,42 @@ def scan_cluster(kubeconfig, context, namespace, max_events, progress=None):
         ("nodes", ["get", "nodes", "-o", "json"]),
         ("PVCs", ["get", "pvc", *scope, "-o", "json"]),
     ]
-    data = {}
-    done = 0
-    report(0.05, "Connecting to the cluster API…")
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        future_map = {
-            executor.submit(run_kubectl, kubeconfig, context, command): key
-            for key, command in resources
-        }
-        for future in as_completed(future_map):
-            key = future_map[future]
-            done += 1
-            report(0.05 + 0.65 * done / len(resources), f"Fetched {key} ({done} of {len(resources)})")
+    hidden = set()
+    for key, res, shown in OPTIONAL_RESOURCES:
+        resources.append((key, ["get", res, *scope, "-o", "json"]))
+        if not shown:
+            hidden.add(key)
+
+    data, skipped, finished = {}, [], 0
+    report(0.05, f"Fetching {len(resources)} resource types from {context}...")
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {pool.submit(run_kubectl, kubeconfig, context, cmd): key for key, cmd in resources}
+        for future in as_completed(futures):
+            key = futures[future]
             try:
                 data[key] = future.result()
-                counts[key] = len(data[key].get("items", []))
+                if key not in hidden:
+                    counts[key] = len(data[key].get("items", []))
             except RuntimeError as exc:
-                err_low = str(exc).lower()
-                if key == "nodes" and ("forbidden" in err_low or "unauthorized" in err_low):
+                low = str(exc).lower()
+                if key == "nodes" and ("forbidden" in low or "cannot list" in low):
                     data[key] = {"items": []}
-                    counts[key] = "skipped (RBAC)"
-                    warnings.append("Node checks skipped: insufficient cluster-wide RBAC permissions.")
+                    counts[key] = "skipped (no permission)"
+                    warnings.append("Node checks were skipped because this identity cannot list nodes.")
+                elif key not in REQUIRED_RESOURCES:
+                    data[key] = {"items": []}
+                    skipped.append(key)
                 else:
                     raise
+            finished += 1
+            report(0.05 + 0.6 * finished / len(resources), f"Fetched {key} ({finished}/{len(resources)})")
+    if skipped:
+        warnings.append("Some optional checks were skipped (no access or unsupported): " + ", ".join(sorted(skipped)) + ".")
 
-    # Enrich container waiting states with relevant pod event messages. The status
-    # may only say "Back-off pulling image", while the event contains the useful
-    # registry response such as "manifest not found" or "unauthorized".
-    report(0.75, "Correlating events with pods…")
+    report(0.7, "Correlating events and changes...")
+    pod_data, event_data = data["pods"], data["events"]
     event_messages = {}
-    for event in data["events"].get("items", []):
+    for event in event_data.get("items", []):
         involved = event.get("involvedObject", {}) or {}
         if involved.get("kind") != "Pod":
             continue
@@ -477,7 +740,7 @@ def scan_cluster(kubeconfig, context, namespace, max_events, progress=None):
         if message:
             event_messages.setdefault(key, []).append(message)
 
-    for pod in data["pods"].get("items", []):
+    for pod in pod_data.get("items", []):
         meta = pod.get("metadata", {})
         key = (meta.get("namespace", "default"), meta.get("name", ""))
         selected_evidence = concise_event_evidence(event_messages.get(key, []))
@@ -490,14 +753,51 @@ def scan_cluster(kubeconfig, context, namespace, max_events, progress=None):
                         part for part in (current_message, selected_evidence) if part
                     )
 
-    report(0.85, "Analyzing pods and events…")
+    report(0.8, "Analyzing...")
     analyze_pods(data["pods"], findings, context, namespace)
     analyze_events(data["events"], findings, context, namespace, max_events)
-    report(0.95, "Checking nodes and volumes…")
     analyze_nodes(data["nodes"], findings, context)
     analyze_pvcs(data["PVCs"], findings, context, namespace)
+    analyze_deployments(data["deployments"], findings, context)
+    analyze_services(data["services"], data["endpoints"], findings, context)
+    analyze_ingresses(data["ingresses"], data["services"], findings, context)
+    analyze_hpas(data["HPAs"], findings, context)
+    analyze_jobs(data["jobs"], findings, context)
+    analyze_pdbs(data["PDBs"], findings, context)
+    correlate_changes(findings, data)
+    if with_logs:
+        attach_logs(kubeconfig, context, findings, report)
     report(1.0, "Scan complete")
     return findings, counts, warnings
+
+
+def scan_fleet(pairs, max_events, progress=None, max_workers=3):
+    results, done = {}, 0
+
+    def one(index, pair):
+        kubeconfig, context = pair
+        summary = {"context": context, "file": kubeconfig.name}
+        try:
+            found, counts, warns = scan_cluster(kubeconfig, context, None, max_events)
+            summary.update({"result": "OK", "counts": counts, "warnings": warns})
+        except RuntimeError as exc:
+            found = []
+            summary.update({"result": "ERROR", "error": str(exc), "counts": {}, "warnings": []})
+        return index, summary, found
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(one, i, pair) for i, pair in enumerate(pairs)]
+        for future in as_completed(futures):
+            index, summary, found = future.result()
+            results[index] = (summary, found)
+            done += 1
+            if progress:
+                progress(done / len(pairs), f"Scanned {summary['context']} ({done} of {len(pairs)})")
+    findings, summaries = [], []
+    for index in sorted(results):
+        summaries.append(results[index][0])
+        findings.extend(results[index][1])
+    return findings, summaries
 
 
 def make_report(findings, scan_summaries, config_dir, namespace):
@@ -536,13 +836,18 @@ def make_report(findings, scan_summaries, config_dir, namespace):
                 f"- **Cluster/context:** `{item['cluster']}`",
                 f"- **Namespace/resource:** `{item['namespace']}/{item['resource']}`",
                 f"- **Evidence:** {item['evidence']}",
-                f"- **Suggested next step:** {item['action']}", "",
             ]
+            if item.get("changes"):
+                lines.append("- **Recent changes:**")
+                lines += [f"  - {change}" for change in item["changes"]]
+            lines += [f"- **Suggested next step:** {item['action']}", ""]
+            if item.get("logs"):
+                lines += ["```text", item["logs"], "```", ""]
     lines += [
         "## Limitations", "",
         "- Context names may not uniquely identify physical clusters.",
         "- Contexts are scanned independently; unreachable or unauthorized contexts are reported as errors.",
-        "- The scanner does not inspect application logs, metrics, cloud-provider APIs, or network packet flows.",
+        "- The scanner only samples recent pod logs (a few pods per scan); it does not read metrics, cloud-provider APIs, or network packet flows.",
         "- It does not change cluster resources.", "",
     ]
     return "\n".join(lines)
@@ -598,6 +903,19 @@ def run_cli(args):
     if not selected:
         print(f"No matching context found for {args.scan!r} in {config_dir}", file=sys.stderr)
         return 2
+    if not args.watch:
+        return _cli_cycle(args, selected, config_dir)
+    code = 1
+    print(f"Watching every {args.watch}s. Press Ctrl+C to stop.", file=sys.stderr)
+    try:
+        while True:
+            code = _cli_cycle(args, selected, config_dir)
+            time.sleep(max(5, args.watch))
+    except KeyboardInterrupt:
+        return code
+
+
+def _cli_cycle(args, selected, config_dir):
     findings, summaries = [], []
     for kubeconfig, context in selected:
         summary = {"context": context, "file": kubeconfig.name}
@@ -612,15 +930,53 @@ def run_cli(args):
             summary.update({"result": "ERROR", "error": str(exc)})
             print(f"[{context}] ERROR: {exc}", file=sys.stderr)
         summaries.append(summary)
+    rules, rule_warns = kt_insights.load_rules(args.rules)
+    for warn in rule_warns:
+        print(f"WARNING: {warn}", file=sys.stderr)
+    findings, ignored = kt_insights.enrich(findings, rules)
+    if ignored:
+        print(f"{ignored} finding(s) hidden by custom rules")
+    diff = None
+    if not args.no_history:
+        if any(s.get("result") == "ERROR" for s in summaries):
+            print("WARNING: history not updated because a cluster failed to scan", file=sys.stderr)
+        else:
+            try:
+                scope = kt_store.scope_key([c for _, c in selected], args.namespace)
+                diff = kt_store.track(findings, scope, args.history_db)
+                print(kt_store.diff_line(diff))
+            except Exception as exc:  # noqa: BLE001 - history must never break a scan
+                print(f"WARNING: scan history unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+    incidents = kt_insights.group_incidents(findings)
     report = make_report(findings, summaries, config_dir, args.namespace)
+    if incidents:
+        report += "\n## Probable shared-cause incidents (heuristic)\n" + "".join(
+            f"- [{i['severity']}] {i['issue']} - {i['count']} resources, {i['cause']} ({i['cluster']})\n" for i in incidents)
     if args.report:
         report_path = Path(args.report).expanduser()
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(report, encoding="utf-8")
         print(f"Report saved to {report_path.resolve()}")
-    else:
+    elif not args.watch:
         print(report)
+    _cli_alert(args, findings, selected, diff)
     return 0 if any(item.get("result") == "OK" for item in summaries) else 1
+
+
+def _cli_alert(args, findings, selected, diff):
+    slack = args.notify_slack or os.environ.get("KUBETRIAGE_SLACK_WEBHOOK")
+    teams = args.notify_teams or os.environ.get("KUBETRIAGE_TEAMS_WEBHOOK")
+    if not args.alert_on or not (slack or teams or args.notify_email):
+        return
+    only_new = diff is not None and not args.alert_repeat
+    if not kt_notify.alert_items(findings, args.alert_on, only_new):
+        print(f"No {'new ' if only_new else ''}findings at {args.alert_on} or above - no alert sent.")
+        return
+    scope = ", ".join(c for _, c in selected)
+    text = kt_notify.build_summary(findings, scope, args.alert_on, diff, only_new)
+    http_ok = os.environ.get("KUBETRIAGE_ALLOW_HTTP_WEBHOOK") == "1"  # testing against a local mock only
+    for channel, outcome in kt_notify.notify(text, slack, teams, args.notify_email, allow_http=http_ok).items():
+        print(f"Alert via {channel}: {outcome}")
 
 
 def _validate_uploaded_kubeconfig(raw: bytes, display_name: str):
@@ -743,28 +1099,25 @@ def _cached_namespaces(st, kubeconfig_str: str, context: str):
     return _load(kubeconfig_str, context)
 
 
-def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, max_events: int):
-    """Render cluster selection and scan results below the single app header."""
+FLEET_KEY = "__fleet__"
 
-    if shutil.which("kubectl"):
-        kubectl_ok = True
-    else:
-        with st.spinner("Preparing kubectl (one-time download)…"):
-            kubectl_ok = ensure_kubectl()
-    if not kubectl_ok:
-        st.error("`kubectl` was not found and could not be downloaded automatically (no outbound access to dl.k8s.io, or unsupported platform). Install kubectl on the server.")
-        return
-    try:
-        contexts = _cached_contexts(st, str(config_dir))
-    except RuntimeError as exc:
-        st.error(str(exc))
-        return
-    if not contexts:
-        st.warning("No usable contexts were found in the selected kubeconfig source.")
-        return
 
+def _aggregate_summaries(summaries):
+    """Combine per-cluster summaries into one summary for the shared KPI tiles."""
+    counts, warnings = {}, []
+    for s in summaries:
+        if s.get("result") != "OK":
+            continue
+        for k, v in (s.get("counts") or {}).items():
+            if isinstance(v, int):
+                counts[k] = counts.get(k, 0) + v
+        warnings += [f"[{s.get('context')}] {w}" for w in s.get("warnings", [])]
+    return {"context": "All clusters", "file": "-", "result": "OK", "counts": counts, "warnings": warnings}
+
+
+def _select_single(st, contexts, source_id):
+    """Cluster + namespace selectors. Returns (kubeconfig, context, namespaces, namespace) or None."""
     context_map = {f"{context}  ·  {path.name}": (path, context) for path, context in contexts}
-    # Both primary selectors use the same 5:2 grid so their input widths align.
     cluster_col, cluster_side_col = st.columns([5, 2], vertical_alignment="bottom")
     with cluster_col:
         selected_label = st.selectbox(
@@ -781,10 +1134,10 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         namespaces = _cached_namespaces(st, str(kubeconfig), context)
     except RuntimeError as exc:
         st.error(f"Could not retrieve namespaces from `{context}`. Check connectivity, authentication, and RBAC. No stale namespace list will be shown.\n\n{exc}")
-        return
+        return None
     if not namespaces:
         st.warning(f"The API returned no namespaces for context `{context}`.")
-        return
+        return None
 
     options = ["All namespaces"] + namespaces
     current = st.session_state.get(namespace_key, "All namespaces")
@@ -808,33 +1161,93 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
             st.toast(f"Refreshed: {len(namespaces)} namespace(s) found.", icon="✅")
         except RuntimeError as exc:
             st.error(f"Namespace refresh failed: {exc}")
+            return None
+    return kubeconfig, context, namespaces, namespace
+
+
+def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, max_events: int):
+    """Render cluster selection and scan results below the single app header."""
+
+    if shutil.which("kubectl"):
+        kubectl_ok = True
+    else:
+        with st.spinner("Preparing kubectl (one-time download)…"):
+            kubectl_ok = ensure_kubectl()
+    if not kubectl_ok:
+        st.error("`kubectl` was not found and could not be downloaded automatically (no outbound access to dl.k8s.io, or unsupported platform). Install kubectl on the server.")
+        return
+    try:
+        contexts = _cached_contexts(st, str(config_dir))
+    except RuntimeError as exc:
+        st.error(str(exc))
+        return
+    if not contexts:
+        st.warning("No usable contexts were found in the selected kubeconfig source.")
+        return
+
+    fleet = False
+    if len(contexts) > 1:
+        mode = st.radio("Scan scope", ["Single cluster", f"All clusters ({len(contexts)})"],
+                        horizontal=True, key=f"scope_mode::{source_id}")
+        fleet = mode != "Single cluster"
+
+    kubeconfig = context = None
+    namespaces, namespace, namespace_filter = [], "All namespaces", None
+    if fleet:
+        context = FLEET_KEY
+        st.caption(f"**Scope:** all {len(contexts)} contexts · all namespaces · scanned {3} at a time, read-only")
+        run_scan = st.button("▶ Run fleet scan", type="primary", use_container_width=True, key=f"run_fleet::{source_id}")
+    else:
+        picked = _select_single(st, contexts, source_id)
+        if picked is None:
             return
+        kubeconfig, context, namespaces, namespace = picked
+        namespace_filter = None if namespace == "All namespaces" else namespace
+        st.caption(f"**Scope:** `{context}` · `{kubeconfig.name}` · `{namespace}` · {len(namespaces)} namespaces discovered")
+        run_scan = st.button("▶ Run incident scan", type="primary", use_container_width=True, key=f"run_single::{source_id}")
 
-    namespace_filter = None if namespace == "All namespaces" else namespace
-    st.caption(f"**Scope:** `{context}` · `{kubeconfig.name}` · `{namespace}` · {len(namespaces)} namespaces discovered")
-    run_scan = st.button("▶ Run incident scan", type="primary", use_container_width=True)
-
+    kc_name = f"{len(contexts)} contexts" if fleet else kubeconfig.name
     if run_scan:
-        summary = {"context": context, "file": kubeconfig.name}
         slot = st.empty()
         bar = slot.progress(0, text="Starting read-only scan…")
 
         def on_progress(fraction, text):
             bar.progress(min(max(fraction, 0.0), 1.0), text=text)
 
-        try:
-            findings, counts, scan_warnings = scan_cluster(
-                kubeconfig, context, namespace_filter, max(1, int(max_events)), progress=on_progress)
-            summary.update({"result": "OK", "counts": counts, "warnings": scan_warnings})
+        if fleet:
+            findings, summaries = scan_fleet(contexts, max(1, int(max_events)), progress=on_progress)
+        else:
+            summary = {"context": context, "file": kubeconfig.name}
+            try:
+                findings, counts, scan_warnings = scan_cluster(
+                    kubeconfig, context, namespace_filter, max(1, int(max_events)), progress=on_progress)
+                summary.update({"result": "OK", "counts": counts, "warnings": scan_warnings})
+            except RuntimeError as exc:
+                summary.update({"result": "ERROR", "error": str(exc)})
+                findings = []
             summaries = [summary]
-        except RuntimeError as exc:
-            summary.update({"result": "ERROR", "error": str(exc)})
-            summaries = [summary]
-            findings = []
         slot.empty()
+        post_warnings, diff, trend = [], None, []
+        rules, rule_warns = kt_insights.load_rules()
+        post_warnings += rule_warns
+        findings, ignored = kt_insights.enrich(findings, rules)
+        if ignored:
+            post_warnings.append(f"{ignored} finding(s) hidden by your custom rules.")
+        scope_key = kt_store.scope_key([c for _, c in contexts] if fleet else [context],
+                                       None if fleet else namespace_filter)
+        if st.session_state.get("kt_history", True):
+            if any(s.get("result") == "ERROR" for s in summaries):
+                post_warnings.append("Scan history not updated: a cluster failed to scan, so a diff would wrongly report its findings as resolved.")
+            else:
+                try:
+                    diff = kt_store.track(findings, scope_key)
+                    trend = kt_store.trend(scope_key)
+                except Exception as exc:  # noqa: BLE001 - history must never break a scan
+                    post_warnings.append(f"Scan history unavailable: {type(exc).__name__}: {exc}")
         st.session_state["last_scan"] = {
-            "source_id": source_id, "source_label": source_label,
-            "context": context, "kubeconfig_name": kubeconfig.name,
+            "diff": diff, "trend": trend, "post_warnings": post_warnings,
+            "source_id": source_id, "source_label": source_label, "fleet": fleet,
+            "context": context, "kubeconfig_name": kc_name,
             "namespace": namespace_filter, "findings": findings, "summaries": summaries,
             "config_dir": source_label,
         }
@@ -842,37 +1255,44 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
     result = st.session_state.get("last_scan")
     if not result:
         st.markdown("### Ready to scan")
-        st.caption("Choose a cluster and namespace, then run the scan. Namespace choices are loaded live from the selected cluster.")
+        st.caption("Choose a cluster and namespace (or scan all clusters), then run the scan.")
         return
     if (result.get("source_id") != source_id or result["context"] != context
-            or result.get("kubeconfig_name") != kubeconfig.name or result["namespace"] != namespace_filter):
+            or result.get("kubeconfig_name") != kc_name or result["namespace"] != namespace_filter):
         st.warning("Your selection or kubeconfig source has changed. Run a new scan to display results for the current scope.")
         return
-    errors = [item for item in result["summaries"] if item.get("result") == "ERROR"]
-    if errors:
-        for item in errors:
-            st.error(f"Scan failed for `{item['context']}`: {item.get('error', 'Unknown error')}")
+    summaries = result["summaries"]
+    errors = [item for item in summaries if item.get("result") == "ERROR"]
+    for item in errors:
+        st.error(f"Scan failed for `{item['context']}`: {item.get('error', 'Unknown error')}")
+    if errors and (not fleet or len(errors) == len(summaries)):
         return
 
     findings = result["findings"]
-    summary = result["summaries"][0]
-    report = make_report(findings, result["summaries"], result["config_dir"], result["namespace"])
-    json_report = json.dumps(
-        {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "context": context,
-            "namespace": namespace_filter or "all",
-            "summary": summary,
-            "findings": findings,
-        },
-        indent=2,
-    )
-    kt_ui.render_results(st, {
-        "findings": findings, "summary": summary, "context": context,
-        "namespace_label": namespace, "kubeconfig_name": kubeconfig.name,
-        "namespaces_count": len(namespaces), "report_md": report, "report_json": json_report,
-        "base_name": f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}",
-    })
+    summary = _aggregate_summaries(summaries) if fleet else summaries[0]
+    now = datetime.now(timezone.utc)
+    report = make_report(findings, summaries, result["config_dir"], result["namespace"])
+    payload = {"generated_at": now.isoformat(), "context": "all" if fleet else context,
+               "namespace": namespace_filter or "all", "summary": summary, "findings": findings}
+    if fleet:
+        payload.update({"scope": "fleet", "summaries": summaries})
+    scope_text = (f"{len(summaries)} clusters" if fleet else f"{context} / {namespace}")
+    for warn in result.get("post_warnings", []):
+        st.warning(warn, icon="⚠️")
+    incidents = kt_insights.group_incidents(findings)
+    render_data = {
+        "diff": result.get("diff"), "trend": result.get("trend"), "incidents": incidents,
+        "findings": findings, "summary": summary,
+        "context": "All clusters" if fleet else context,
+        "namespace_label": namespace, "kubeconfig_name": kc_name,
+        "namespaces_count": len(namespaces), "report_md": report,
+        "report_json": json.dumps(payload, indent=2),
+        "report_html": kt_ui.build_html_report(findings, summaries, scope_text, now.strftime("%Y-%m-%d %H:%M UTC")),
+        "fleet": summaries if fleet else None,
+        "base_name": "kubetriage-fleet" if fleet else f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}",
+    }
+    kt_ui.render_results(st, render_data)
+    kt_actions.render_actions(st, {"findings": findings, "scope_text": scope_text, "diff": result.get("diff")})
 
 
 def main():
@@ -899,6 +1319,8 @@ def main():
         kt_ui.sidebar_heading(st, "Scan settings")
         max_events = st.number_input("Maximum event findings", min_value=1, max_value=200, value=30, step=1,
                                      help="Caps distinct event-based findings per scan; pod, node, and PVC checks remain independent.")
+        st.checkbox("Save scan history (local SQLite)", value=True, key="kt_history",
+                    help=f"Stores findings (with evidence and masked logs) in {kt_store.db_path()} to show new/resolved/persisting changes.")
         kt_ui.sidebar_safeguards(st)
 
     uploaded = source_mode == "Upload kubeconfig"
@@ -943,6 +1365,16 @@ def build_cli_parser():
     parser.add_argument("--namespace", help="Limit findings to one namespace; omit to scan all namespaces")
     parser.add_argument("--report", help="Write Markdown report to this path")
     parser.add_argument("--max-events", type=int, default=30, help="Maximum distinct event findings per cluster")
+    parser.add_argument("--history-db", help="SQLite history path (default ~/.kubetriage/history.db or $KUBETRIAGE_DB)")
+    parser.add_argument("--no-history", action="store_true", help="Do not read or write scan history")
+    parser.add_argument("--rules", help="Custom rules YAML (default ~/.kubetriage/rules.yaml or $KUBETRIAGE_RULES)")
+    parser.add_argument("--alert-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"],
+                        help="Send notifications when findings at/above this severity appear")
+    parser.add_argument("--alert-repeat", action="store_true", help="Alert on persisting findings too, not only new ones")
+    parser.add_argument("--notify-slack", help="Slack webhook URL (or $KUBETRIAGE_SLACK_WEBHOOK)")
+    parser.add_argument("--notify-teams", help="Teams webhook URL (or $KUBETRIAGE_TEAMS_WEBHOOK)")
+    parser.add_argument("--notify-email", help="Email recipient (SMTP via $KUBETRIAGE_SMTP_HOST/PORT/USER/PASSWORD/FROM)")
+    parser.add_argument("--watch", type=int, metavar="SECONDS", help="Repeat the scan every SECONDS (scheduled scans)")
     return parser
 
 

@@ -4,6 +4,7 @@
 # CLI mode: python3 KubeTriage.py --scan CONTEXT --namespace NAMESPACE --report reports/report.md
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -11,9 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import hashlib
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -176,7 +177,10 @@ def analyze_pods(pods, findings, cluster, namespace_filter=None):
         resource = f"Pod/{name}"
         status = pod.get("status", {})
         phase = status.get("phase", "Unknown")
-        container_statuses = status.get("containerStatuses", []) or []
+        container_statuses = (
+            (status.get("initContainerStatuses") or [])
+            + (status.get("containerStatuses") or [])
+        )
         waiting_states = []
         restart_total = 0
         oom_containers = []
@@ -236,11 +240,28 @@ def analyze_pods(pods, findings, cluster, namespace_filter=None):
             )
         else:
             if phase == "Pending":
-                add_finding(
-                    findings, cluster, namespace, resource, "HIGH", "Pod is not running yet",
-                    "Pod phase is Pending and no image-pull failure was detected in container status.",
-                    f"Run `kubectl describe pod {name} -n {namespace}` and check scheduling events, node capacity, taints, and PVCs."
+                unschedulable = next(
+                    (
+                        cond for cond in (status.get("conditions") or [])
+                        if cond.get("type") == "PodScheduled" and cond.get("status") == "False"
+                    ),
+                    None,
                 )
+                if unschedulable:
+                    reason = unschedulable.get("reason", "Unschedulable")
+                    msg = unschedulable.get("message") or "Pod cannot be scheduled."
+                    add_finding(
+                        findings, cluster, namespace, resource, "HIGH",
+                        f"Pod is Pending ({reason})",
+                        msg,
+                        f"Run `kubectl describe pod {name} -n {namespace}` and check node capacity, taints/tolerations, affinity, and PVCs."
+                    )
+                else:
+                    add_finding(
+                        findings, cluster, namespace, resource, "HIGH", "Pod is not running yet",
+                        "Pod phase is Pending and no image-pull failure was detected in container status.",
+                        f"Run `kubectl describe pod {name} -n {namespace}` and check scheduling events, node capacity, taints, and PVCs."
+                    )
 
             for item in waiting_states:
                 reason = item["reason"]
@@ -398,6 +419,7 @@ def analyze_pvcs(pvcs, findings, cluster, namespace_filter=None):
 def scan_cluster(kubeconfig, context, namespace, max_events):
     findings = []
     counts = {}
+    warnings = []
     # Query only the selected namespace (also works with namespace-scoped RBAC);
     # fall back to all namespaces when none is selected. Nodes are cluster-scoped.
     scope = ["-n", namespace] if namespace else ["-A"]
@@ -408,9 +430,24 @@ def scan_cluster(kubeconfig, context, namespace, max_events):
         ("PVCs", ["get", "pvc", *scope, "-o", "json"]),
     ]
     data = {}
-    for key, command in resources:
-        data[key] = run_kubectl(kubeconfig, context, command)
-        counts[key] = len(data[key].get("items", []))
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        future_map = {
+            executor.submit(run_kubectl, kubeconfig, context, command): key
+            for key, command in resources
+        }
+        for future in as_completed(future_map):
+            key = future_map[future]
+            try:
+                data[key] = future.result()
+                counts[key] = len(data[key].get("items", []))
+            except RuntimeError as exc:
+                err_low = str(exc).lower()
+                if key == "nodes" and ("forbidden" in err_low or "unauthorized" in err_low):
+                    data[key] = {"items": []}
+                    counts[key] = "skipped (RBAC)"
+                    warnings.append("Node checks skipped: insufficient cluster-wide RBAC permissions.")
+                else:
+                    raise
 
     # Enrich container waiting states with relevant pod event messages. The status
     # may only say "Back-off pulling image", while the event contains the useful
@@ -445,7 +482,7 @@ def scan_cluster(kubeconfig, context, namespace, max_events):
     analyze_events(data["events"], findings, context, namespace, max_events)
     analyze_nodes(data["nodes"], findings, context)
     analyze_pvcs(data["PVCs"], findings, context, namespace)
-    return findings, counts
+    return findings, counts, warnings
 
 
 def make_report(findings, scan_summaries, config_dir, namespace):
@@ -466,6 +503,8 @@ def make_report(findings, scan_summaries, config_dir, namespace):
         lines.append(f"| `{summary['context']}` | `{summary['file']}` | {result} | {resources or '—'} |")
         if summary.get("error"):
             lines.append(f"\n**Error for `{summary['context']}`:** {summary['error']}\n")
+        for warn in summary.get("warnings", []):
+            lines.append(f"\n> **Warning for `{summary['context']}`:** {warn}\n")
 
     lines += ["", "## Findings", "", "Related symptoms are grouped to reduce duplicate findings. Evidence is taken from Kubernetes state/events; likely causes are hypotheses to verify before changing resources.", ""]
     if not findings:
@@ -492,14 +531,6 @@ def make_report(findings, scan_summaries, config_dir, namespace):
         "- It does not change cluster resources.", "",
     ]
     return "\n".join(lines)
-
-"""KubeTriage Streamlit UI and CLI entry point."""
-
-import os
-import shutil
-import sys
-from datetime import datetime, timezone
-from pathlib import Path
 
 DEFAULT_REPORT_DIR = Path(__file__).resolve().parent / "reports"
 
@@ -556,10 +587,12 @@ def run_cli(args):
     for kubeconfig, context in selected:
         summary = {"context": context, "file": kubeconfig.name}
         try:
-            found, counts = scan_cluster(kubeconfig, context, args.namespace, args.max_events)
+            found, counts, scan_warnings = scan_cluster(kubeconfig, context, args.namespace, args.max_events)
             findings.extend(found)
-            summary.update({"result": "OK", "counts": counts})
+            summary.update({"result": "OK", "counts": counts, "warnings": scan_warnings})
             print(f"[{context}] scanned: {counts}")
+            for warn in scan_warnings:
+                print(f"[{context}] WARNING: {warn}", file=sys.stderr)
         except RuntimeError as exc:
             summary.update({"result": "ERROR", "error": str(exc)})
             print(f"[{context}] ERROR: {exc}", file=sys.stderr)
@@ -646,6 +679,20 @@ def _write_uploaded_kubeconfigs(uploaded_files, destination: Path):
     return paths
 
 
+def _cached_contexts(st, config_dir_str: str):
+    @st.cache_data(ttl=60, show_spinner=False)
+    def _load(path_str: str):
+        return [(str(p), c) for p, c in get_contexts(Path(path_str))]
+    return [(Path(p), c) for p, c in _load(config_dir_str)]
+
+
+def _cached_namespaces(st, kubeconfig_str: str, context: str):
+    @st.cache_data(ttl=60, show_spinner=False)
+    def _load(kc_str: str, ctx: str):
+        return get_namespaces(Path(kc_str), ctx)
+    return _load(kubeconfig_str, context)
+
+
 def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, max_events: int):
     """Render cluster selection and scan results below the single app header."""
 
@@ -655,7 +702,7 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         st.error("`kubectl` was not found and could not be downloaded automatically (no outbound access to dl.k8s.io, or unsupported platform). Install kubectl on the server.")
         return
     try:
-        contexts = get_contexts(config_dir)
+        contexts = _cached_contexts(st, str(config_dir))
     except RuntimeError as exc:
         st.error(str(exc))
         return
@@ -678,7 +725,7 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
 
     namespace_key = f"namespace_selection::{source_id}::{context}::{kubeconfig.name}"
     try:
-        namespaces = get_namespaces(kubeconfig, context)
+        namespaces = _cached_namespaces(st, str(kubeconfig), context)
     except RuntimeError as exc:
         st.error(f"Could not retrieve namespaces from `{context}`. Check connectivity, authentication, and RBAC. No stale namespace list will be shown.\n\n{exc}")
         return
@@ -699,8 +746,9 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
     with namespace_side_col:
         refresh = st.button("↻ Refresh namespaces", use_container_width=True, key=f"refresh::{source_id}::{context}")
     if refresh:
+        st.cache_data.clear()
         try:
-            namespaces = get_namespaces(kubeconfig, context)
+            namespaces = _cached_namespaces(st, str(kubeconfig), context)
             options = ["All namespaces"] + namespaces
             if st.session_state.get(namespace_key) not in options:
                 st.session_state[namespace_key] = "All namespaces"
@@ -718,9 +766,9 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         summary = {"context": context, "file": kubeconfig.name}
         progress = st.progress(0, text="Starting read-only scan…")
         try:
-            progress.progress(20, text="Reading pods, events, nodes, and PVCs…")
-            findings, counts = scan_cluster(kubeconfig, context, namespace_filter, max(1, int(max_events)))
-            summary.update({"result": "OK", "counts": counts})
+            progress.progress(20, text="Reading pods, events, nodes, and PVCs in parallel…")
+            findings, counts, scan_warnings = scan_cluster(kubeconfig, context, namespace_filter, max(1, int(max_events)))
+            summary.update({"result": "OK", "counts": counts, "warnings": scan_warnings})
             summaries = [summary]
             progress.progress(100, text="Scan complete")
         except RuntimeError as exc:
@@ -752,21 +800,32 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
 
     findings = result["findings"]
     summary = result["summaries"][0]
-    st.divider()
-    st.subheader("Scan overview")
-    overview = [
-        {"Resource type": "Pods", "Count": summary["counts"].get("pods", 0)},
-        {"Resource type": "Events", "Count": summary["counts"].get("events", 0)},
-        {"Resource type": "Nodes (cluster-wide)", "Count": summary["counts"].get("nodes", 0)},
-        {"Resource type": "Persistent volume claims", "Count": summary["counts"].get("PVCs", 0)},
-    ]
-    st.dataframe(overview, hide_index=True, use_container_width=True, column_config={"Count": st.column_config.NumberColumn(format="%d")})
+    for warn in summary.get("warnings", []):
+        st.warning(warn, icon="⚠️")
 
-    st.subheader("Findings by severity")
+    st.divider()
     counts = severity_counts(findings)
-    severity_rows = [{"Severity": severity, "Findings": counts[severity], "Priority": "Immediate attention" if severity == "CRITICAL" else "High priority" if severity == "HIGH" else "Review" if severity == "MEDIUM" else "Monitor" if severity == "LOW" else "Informational"} for severity in SEVERITY_ORDER]
-    st.dataframe(severity_rows, hide_index=True, use_container_width=True,
-                 column_config={"Severity": st.column_config.TextColumn("Severity"), "Findings": st.column_config.NumberColumn("Findings", format="%d")})
+    crit_high = counts.get("CRITICAL", 0) + counts.get("HIGH", 0)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Findings", len(findings))
+    m2.metric("Critical / High", crit_high)
+    m3.metric("Pods Scanned", summary["counts"].get("pods", 0))
+    m4.metric("Nodes / PVCs", f"{summary['counts'].get('nodes', 0)} / {summary['counts'].get('PVCs', 0)}")
+
+    with st.expander("Scan overview & severity breakdown", expanded=False):
+        ov_col, sev_col = st.columns(2)
+        with ov_col:
+            overview = [
+                {"Resource type": "Pods", "Count": str(summary["counts"].get("pods", 0))},
+                {"Resource type": "Events", "Count": str(summary["counts"].get("events", 0))},
+                {"Resource type": "Nodes (cluster-wide)", "Count": str(summary["counts"].get("nodes", 0))},
+                {"Resource type": "Persistent volume claims", "Count": str(summary["counts"].get("PVCs", 0))},
+            ]
+            st.dataframe(overview, hide_index=True, use_container_width=True)
+        with sev_col:
+            severity_rows = [{"Severity": severity, "Findings": counts[severity], "Priority": "Immediate attention" if severity == "CRITICAL" else "High priority" if severity == "HIGH" else "Review" if severity == "MEDIUM" else "Monitor" if severity == "LOW" else "Informational"} for severity in SEVERITY_ORDER]
+            st.dataframe(severity_rows, hide_index=True, use_container_width=True,
+                         column_config={"Severity": st.column_config.TextColumn("Severity"), "Findings": st.column_config.NumberColumn("Findings", format="%d")})
 
     st.subheader(f"Findings · {len(findings)}")
     if not findings:
@@ -788,18 +847,33 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
                     st.markdown(f"**{item.get('issue', 'Finding')}**")
                     st.caption(f"{item.get('namespace', '-')}/{item.get('resource', '-')} · context: {item.get('cluster', context)}")
                 with sev_col:
-                    st.markdown(f"`{sev}`")
+                    st.markdown(f'<span class="kt-badge kt-badge-{sev}">{sev}</span>', unsafe_allow_html=True)
                 with st.expander("Evidence and recommended next steps", expanded=(sev in ("CRITICAL", "HIGH"))):
                     st.markdown("**Observed evidence**")
                     st.code(str(item.get("evidence", "No evidence provided")), language=None)
                     st.markdown("**Recommended investigation**")
                     st.write(item.get("action", "Validate the resource and its recent events."))
 
-    report = make_report(findings, result["summaries"], Path(result["config_dir"]), result["namespace"])
+    report = make_report(findings, result["summaries"], result["config_dir"], result["namespace"])
+    json_report = json.dumps(
+        {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "context": context,
+            "namespace": namespace_filter or "all",
+            "summary": summary,
+            "findings": findings,
+        },
+        indent=2,
+    )
     st.divider()
-    report_name = f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}.md"
-    st.download_button("⬇ Download Markdown report", data=report, file_name=report_name,
-                       mime="text/markdown", use_container_width=True)
+    base_name = f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}"
+    dl_md, dl_json = st.columns(2)
+    with dl_md:
+        st.download_button("⬇ Download Markdown report", data=report, file_name=f"{base_name}.md",
+                           mime="text/markdown", use_container_width=True)
+    with dl_json:
+        st.download_button("⬇ Download JSON report", data=json_report, file_name=f"{base_name}.json",
+                           mime="application/json", use_container_width=True)
     st.caption("Heuristic diagnostics only. Validate findings before taking action. No cluster resources were changed.")
 
 
@@ -814,6 +888,12 @@ def main():
       div[data-testid="stExpander"] {border-radius: 10px; border: 1px solid rgba(128,128,128,.25);}
       .kt-subtitle {color: #9aa4b2; margin-top: -12px; margin-bottom: 18px;}
       div[data-testid="stDataFrame"] {border: 1px solid rgba(128,128,128,.2); border-radius: 8px; overflow: hidden;}
+      .kt-badge {display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.04em;}
+      .kt-badge-CRITICAL {background: rgba(239,68,68,.18); color: #ef4444; border: 1px solid rgba(239,68,68,.4);}
+      .kt-badge-HIGH {background: rgba(249,115,22,.18); color: #f97316; border: 1px solid rgba(249,115,22,.4);}
+      .kt-badge-MEDIUM {background: rgba(234,179,8,.18); color: #eab308; border: 1px solid rgba(234,179,8,.4);}
+      .kt-badge-LOW {background: rgba(59,130,246,.18); color: #3b82f6; border: 1px solid rgba(59,130,246,.4);}
+      .kt-badge-INFO {background: rgba(148,163,184,.18); color: #94a3b8; border: 1px solid rgba(148,163,184,.4);}
     </style>
     """, unsafe_allow_html=True)
 

@@ -17,6 +17,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
+import kt_ui
 
 DEFAULT_CONFIG_DIR = Path.home() / "Downloads" / "Duplo Kube Configs"
 CONFIG_EXTENSIONS = {".yaml", ".yml"}
@@ -800,60 +801,6 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
 
     findings = result["findings"]
     summary = result["summaries"][0]
-    for warn in summary.get("warnings", []):
-        st.warning(warn, icon="⚠️")
-
-    st.divider()
-    counts = severity_counts(findings)
-    crit_high = counts.get("CRITICAL", 0) + counts.get("HIGH", 0)
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Findings", len(findings))
-    m2.metric("Critical / High", crit_high)
-    m3.metric("Pods Scanned", summary["counts"].get("pods", 0))
-    m4.metric("Nodes / PVCs", f"{summary['counts'].get('nodes', 0)} / {summary['counts'].get('PVCs', 0)}")
-
-    with st.expander("Scan overview & severity breakdown", expanded=False):
-        ov_col, sev_col = st.columns(2)
-        with ov_col:
-            overview = [
-                {"Resource type": "Pods", "Count": str(summary["counts"].get("pods", 0))},
-                {"Resource type": "Events", "Count": str(summary["counts"].get("events", 0))},
-                {"Resource type": "Nodes (cluster-wide)", "Count": str(summary["counts"].get("nodes", 0))},
-                {"Resource type": "Persistent volume claims", "Count": str(summary["counts"].get("PVCs", 0))},
-            ]
-            st.dataframe(overview, hide_index=True, use_container_width=True)
-        with sev_col:
-            severity_rows = [{"Severity": severity, "Findings": counts[severity], "Priority": "Immediate attention" if severity == "CRITICAL" else "High priority" if severity == "HIGH" else "Review" if severity == "MEDIUM" else "Monitor" if severity == "LOW" else "Informational"} for severity in SEVERITY_ORDER]
-            st.dataframe(severity_rows, hide_index=True, use_container_width=True,
-                         column_config={"Severity": st.column_config.TextColumn("Severity"), "Findings": st.column_config.NumberColumn("Findings", format="%d")})
-
-    st.subheader(f"Findings · {len(findings)}")
-    if not findings:
-        st.success("No findings matched the current checks. This does not guarantee cluster health.")
-    else:
-        ordered = sorted(findings, key=lambda item: (SEVERITY_ORDER.get(item.get("severity", "INFO"), 99), item.get("namespace", "-"), item.get("resource", "-")))
-        filter_col, search_col = st.columns([2, 2])
-        with filter_col:
-            severity_filter = st.multiselect("Filter by severity", list(SEVERITY_ORDER), default=[s for s in SEVERITY_ORDER if counts[s] > 0])
-        with search_col:
-            search = st.text_input("Search findings", placeholder="Issue, namespace, resource…")
-        visible = [item for item in ordered if item.get("severity") in severity_filter and search.casefold() in " ".join(str(item.get(k, "")) for k in ("issue", "namespace", "resource", "evidence", "action")).casefold()]
-        st.caption(f"Showing {len(visible)} of {len(findings)} findings")
-        for item in visible:
-            sev = item.get("severity", "INFO")
-            with st.container(border=True):
-                head_col, sev_col = st.columns([6, 1.2])
-                with head_col:
-                    st.markdown(f"**{item.get('issue', 'Finding')}**")
-                    st.caption(f"{item.get('namespace', '-')}/{item.get('resource', '-')} · context: {item.get('cluster', context)}")
-                with sev_col:
-                    st.markdown(f'<span class="kt-badge kt-badge-{sev}">{sev}</span>', unsafe_allow_html=True)
-                with st.expander("Evidence and recommended next steps", expanded=(sev in ("CRITICAL", "HIGH"))):
-                    st.markdown("**Observed evidence**")
-                    st.code(str(item.get("evidence", "No evidence provided")), language=None)
-                    st.markdown("**Recommended investigation**")
-                    st.write(item.get("action", "Validate the resource and its recent events."))
-
     report = make_report(findings, result["summaries"], result["config_dir"], result["namespace"])
     json_report = json.dumps(
         {
@@ -865,69 +812,47 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         },
         indent=2,
     )
-    st.divider()
-    base_name = f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}"
-    dl_md, dl_json = st.columns(2)
-    with dl_md:
-        st.download_button("⬇ Download Markdown report", data=report, file_name=f"{base_name}.md",
-                           mime="text/markdown", use_container_width=True)
-    with dl_json:
-        st.download_button("⬇ Download JSON report", data=json_report, file_name=f"{base_name}.json",
-                           mime="application/json", use_container_width=True)
-    st.caption("Heuristic diagnostics only. Validate findings before taking action. No cluster resources were changed.")
+    kt_ui.render_results(st, {
+        "findings": findings, "summary": summary, "context": context,
+        "namespace_label": namespace, "kubeconfig_name": kubeconfig.name,
+        "namespaces_count": len(namespaces), "report_md": report, "report_json": json_report,
+        "base_name": f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}",
+    })
 
 
 def main():
     import streamlit as st
 
-    st.set_page_config(page_title="KubeTriage", page_icon="🩺", layout="wide")
-    st.markdown("""
-    <style>
-      .block-container {padding-top: 1.7rem; padding-bottom: 2.5rem; max-width: 1500px;}
-      [data-testid="stMetric"] {background: rgba(128,128,128,.08); border: 1px solid rgba(128,128,128,.22); padding: 14px 16px; border-radius: 12px;}
-      div[data-testid="stExpander"] {border-radius: 10px; border: 1px solid rgba(128,128,128,.25);}
-      .kt-subtitle {color: #9aa4b2; margin-top: -12px; margin-bottom: 18px;}
-      div[data-testid="stDataFrame"] {border: 1px solid rgba(128,128,128,.2); border-radius: 8px; overflow: hidden;}
-      .kt-badge {display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.04em;}
-      .kt-badge-CRITICAL {background: rgba(239,68,68,.18); color: #ef4444; border: 1px solid rgba(239,68,68,.4);}
-      .kt-badge-HIGH {background: rgba(249,115,22,.18); color: #f97316; border: 1px solid rgba(249,115,22,.4);}
-      .kt-badge-MEDIUM {background: rgba(234,179,8,.18); color: #eab308; border: 1px solid rgba(234,179,8,.4);}
-      .kt-badge-LOW {background: rgba(59,130,246,.18); color: #3b82f6; border: 1px solid rgba(59,130,246,.4);}
-      .kt-badge-INFO {background: rgba(148,163,184,.18); color: #94a3b8; border: 1px solid rgba(148,163,184,.4);}
-    </style>
-    """, unsafe_allow_html=True)
+    st.set_page_config(page_title="KubeTriage · Kubernetes Incident Triage", page_icon="🩺",
+                       layout="wide", initial_sidebar_state="expanded")
+    kt_ui.inject_css(st)
 
     with st.sidebar:
-        st.title("⚙️ Configuration")
+        kt_ui.sidebar_brand(st)
+        kt_ui.sidebar_heading(st, "Connection")
         source_mode = st.radio("Kubeconfig source", ["Upload kubeconfig", "Use local directory"], index=0,
-                               help="Upload one or more self-contained kubeconfig YAML files, or use a local directory when running KubeTriage on your own machine.")
+                               help="Upload self-contained kubeconfig YAML files, or use a local directory when running KubeTriage on your own machine.")
         uploads = []
         config_dir_text = ""
         if source_mode == "Upload kubeconfig":
-            uploads = st.file_uploader("Upload kubeconfig YAML file(s)", type=["yaml", "yml"], accept_multiple_files=True,
-                                       help="Files are used temporarily for this Streamlit session. Upload only kubeconfigs you are authorized to use.") or []
-            st.warning("Security: uploaded kubeconfigs contain cluster credentials and are sent to the server running this app. Use only over HTTPS on a trusted, access-controlled deployment. Exec plugins and external credential files are rejected.", icon="🔐")
+            uploads = st.file_uploader("Kubeconfig YAML file(s)", type=["yaml", "yml"], accept_multiple_files=True,
+                                       help="Files are used temporarily for this session. Upload only kubeconfigs you are authorized to use.") or []
+            st.warning("Uploaded kubeconfigs contain credentials and are sent to the server running this app. Use only over HTTPS on a trusted deployment. Exec plugins and external credential files are rejected.", icon="🔐")
         else:
             config_dir_text = st.text_input("Kubeconfig directory", value=os.environ.get("KUBETRIAGE_CONFIG_DIR", str(DEFAULT_CONFIG_DIR)),
                                             help="Directory containing YAML kubeconfig files on the machine running KubeTriage.")
+        kt_ui.sidebar_heading(st, "Scan settings")
         max_events = st.number_input("Maximum event findings", min_value=1, max_value=200, value=30, step=1,
-                                     help="Caps the number of distinct event-based findings per scan; pod, node, and PVC checks remain independent.")
-        with st.expander("What does this setting do?", expanded=False):
-            st.write("Maximum event findings limits noisy/repeated event-based findings so one scan stays readable.")
-        st.divider()
-        st.markdown("**Scan safeguards**")
-        st.caption("✓ Read-only Kubernetes API queries")
-        st.caption("✓ No resource changes or deletions")
-        st.caption("✓ Namespace list fetched live from selected cluster")
+                                     help="Caps distinct event-based findings per scan; pod, node, and PVC checks remain independent.")
+        kt_ui.sidebar_safeguards(st)
 
-    st.title("🩺 KubeTriage")
-    st.markdown('<div class="kt-subtitle">Kubernetes incident triage · multi-cluster · read-only</div>', unsafe_allow_html=True)
-    st.info("Select a cluster and namespace to inspect pod health, warning events, node conditions, and persistent volume claims. KubeTriage does not modify cluster resources.", icon="🛡️")
+    uploaded = source_mode == "Upload kubeconfig"
+    connected = bool(uploads) if uploaded else Path(config_dir_text).expanduser().is_dir()
+    kt_ui.render_topbar(st, connected, "last_scan" in st.session_state)
 
-    if source_mode == "Upload kubeconfig":
+    if uploaded:
         if not uploads:
-            st.markdown("### Connect your cluster")
-            st.caption("Upload one or more kubeconfig YAML files in the sidebar to discover their contexts and namespaces.")
+            kt_ui.render_landing(st)
             return
         # Fingerprint content for stable session-state identity; never use user filenames as paths.
         digest = hashlib.sha256()
@@ -943,6 +868,7 @@ def main():
                 _render_dashboard(st, config_dir, source_id, source_label, int(max_events))
         except RuntimeError as exc:
             st.error(f"Could not use uploaded kubeconfig: {exc}")
+        kt_ui.render_footer(st)
         return
 
     config_dir = Path(config_dir_text).expanduser().resolve()
@@ -951,6 +877,7 @@ def main():
         return
     source_id = "local-" + hashlib.sha256(str(config_dir).encode()).hexdigest()[:16]
     _render_dashboard(st, config_dir, source_id, str(config_dir), int(max_events))
+    kt_ui.render_footer(st)
 
 
 def build_cli_parser():

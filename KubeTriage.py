@@ -21,12 +21,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 import kt_actions
+import kt_deprecations
+import kt_export
 import kt_insights
+import kt_netguard
 import kt_notify
+import kt_posture
 import kt_store
 import kt_ui
 
-DEFAULT_CONFIG_DIR = Path.home() / "Downloads" / "Duplo Kube Configs"
+DEFAULT_CONFIG_DIR = Path.home() / ".kube"
 CONFIG_EXTENSIONS = {".yaml", ".yml"}
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 KUBECTL_FALLBACK_VERSION = "v1.30.0"
@@ -46,11 +50,20 @@ def ensure_kubectl():
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
     if system not in ("linux", "darwin") or not arch:
         return False
-    bin_dir = Path(tempfile.gettempdir()) / "kubetriage-bin"
+    bin_dir = kubectl_cache_dir()
     target = bin_dir / "kubectl"
-    if not target.exists():
+    if not _cache_trusted(bin_dir, target):
         try:
-            bin_dir.mkdir(parents=True, exist_ok=True)
+            bin_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not _dir_trusted(bin_dir):
+                print(f"WARNING: refusing to use kubectl cache {bin_dir}: not owned by you or writable by others",
+                      file=sys.stderr)
+                return False
+            for stale in (target, _digest_file(target)):
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
             try:
                 with urllib.request.urlopen("https://dl.k8s.io/release/stable.txt", timeout=15) as r:
                     version = r.read().decode().strip()
@@ -67,8 +80,9 @@ def ensure_kubectl():
                 return False
             tmp = target.with_suffix(".part")
             tmp.write_bytes(data)
-            tmp.chmod(0o755)
+            tmp.chmod(0o700)
             tmp.replace(target)
+            _digest_file(target).write_text(hashlib.sha256(data).hexdigest(), encoding="utf-8")
         except Exception as exc:
             print(f"WARNING: could not download kubectl: {exc}", file=sys.stderr)
             return False
@@ -76,7 +90,52 @@ def ensure_kubectl():
     return bool(shutil.which("kubectl"))
 
 
-def run_command(command, timeout=45):
+def kubectl_cache_dir():
+    """Per-user cache (not the shared system temp dir, where another user could plant a binary)."""
+    override = os.environ.get("KUBETRIAGE_BIN_DIR")
+    if override:
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "kubetriage" / "bin"
+
+
+def _digest_file(target):
+    return target.with_name(target.name + ".sha256")
+
+
+def _dir_trusted(path):
+    """True if `path` is a directory owned by the current user and not group/world writable."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    return not (st.st_mode & 0o022)
+
+
+def _cache_trusted(bin_dir, target):
+    """A cached kubectl is reused only if its directory is private to us and it still matches the
+    SHA-256 recorded when it was downloaded and verified."""
+    try:
+        if not target.is_file() or not _dir_trusted(bin_dir) or os.stat(target).st_mode & 0o022:
+            return False
+        recorded = _digest_file(target).read_text(encoding="utf-8").strip()
+        return hashlib.sha256(target.read_bytes()).hexdigest() == recorded
+    except OSError:
+        return False
+
+
+def kubectl_timeout():
+    try:
+        value = int(os.environ.get("KUBETRIAGE_KUBECTL_TIMEOUT", "") or 45)
+    except ValueError:
+        value = 45
+    return max(5, min(value, 3600))
+
+
+def run_command(command, timeout=None):
+    timeout = timeout or kubectl_timeout()
     try:
         result = subprocess.run(
             command, check=False, capture_output=True, text=True, timeout=timeout
@@ -103,14 +162,14 @@ def run_kubectl(kubeconfig, context, args):
 
 
 def discover_contexts(config_dir):
-    """Return (kubeconfig path, context name) pairs for YAML kubeconfig files."""
+    """Return (kubeconfig path, context name) pairs for kubeconfig files (*.yaml, *.yml, or a file named `config`)."""
     if not config_dir.is_dir():
         raise RuntimeError(f"Kubeconfig directory does not exist: {config_dir}")
 
     pairs = []
     files = sorted(
         p for p in config_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in CONFIG_EXTENSIONS
+        if p.is_file() and (p.suffix.lower() in CONFIG_EXTENSIONS or p.name == "config")
     )
     for path in files:
         try:
@@ -143,15 +202,27 @@ def add_finding(findings, cluster, namespace, resource, severity, issue, evidenc
     findings.append(finding)
 
 
-_SECRET_KV = re.compile(r"(?i)(pass(?:word|wd)?|secret|token|api[_-]?key|authorization)(\s*[=:]\s*)([^\s,;\"']+)")
+_AUTH_HEADER = re.compile(r"(?i)(authorization[\"']?\s*[=:]\s*[\"']?)(?:(?:basic|bearer|token|digest|negotiate)\s+)?[^\s\"',;]+")
+_SECRET_KEY = r"(?:pass(?:word|wd)?|secret|token|api[_-]?key|credential)"
+_SECRET_QUOTED = re.compile(r"(?i)(" + _SECRET_KEY + r"[\"']?\s*[=:]\s*)(?:\"[^\"\n]*\"|'[^'\n]*')")
+_SECRET_KV = re.compile(r"(?i)(" + _SECRET_KEY + r"[\"']?\s*[=:]\s*)([^\r\n,;\"'}]*[^\s,;\"'}])")
 _BEARER = re.compile(r"(?i)bearer\s+[a-z0-9\-._~+/]+=*")
 _AWS_KEY = re.compile(r"AKIA[0-9A-Z]{16}")
 
 
+def _mask_kv(match):
+    prefix, value = match.group(1), match.group(2)
+    if prefix.rstrip().endswith("="):  # key=value pairs: only the first word is the value
+        _, space, rest = value.partition(" ")
+        return prefix + "***" + space + rest
+    return prefix + "***"  # `key: value` - mask everything up to the end of the value
+
+
 def mask_secrets(text):
+    text = _AUTH_HEADER.sub(lambda m: m.group(1) + "***", text)
     text = _BEARER.sub("Bearer ***", text)
-    text = _SECRET_KV.sub(
-        lambda m: m.group(0) if m.group(3).lower() == "bearer" else m.group(1) + m.group(2) + "***", text)
+    text = _SECRET_QUOTED.sub(lambda m: m.group(1) + '"***"', text)
+    text = _SECRET_KV.sub(_mask_kv, text)
     return _AWS_KEY.sub("AKIA****************", text)
 
 
@@ -209,6 +280,17 @@ def concise_event_evidence(messages, max_chars=500):
     return result
 
 
+TRANSIENT_WAIT_REASONS = {"ContainerCreating", "PodInitializing"}
+PENDING_GRACE_SECONDS = 300  # a Pending pod that is not unschedulable is only reported after this long
+
+
+def _pending_too_long(meta, now=None):
+    created = _parse_ts(meta.get("creationTimestamp"))
+    if not created:
+        return True
+    return ((now or datetime.now(timezone.utc)) - created).total_seconds() >= PENDING_GRACE_SECONDS
+
+
 def analyze_pods(pods, findings, cluster, namespace_filter=None):
     for pod in pods.get("items", []):
         meta = pod.get("metadata", {})
@@ -233,7 +315,7 @@ def analyze_pods(pods, findings, cluster, namespace_filter=None):
             restart_total += int(container.get("restartCount", 0) or 0)
             state = container.get("state", {}) or {}
             waiting_state = state.get("waiting", {}) or {}
-            if waiting_state.get("reason"):
+            if waiting_state.get("reason") and waiting_state["reason"] not in TRANSIENT_WAIT_REASONS:
                 waiting_states.append({
                     "container": container_name,
                     "reason": waiting_state.get("reason", ""),
@@ -282,6 +364,14 @@ def analyze_pods(pods, findings, cluster, namespace_filter=None):
                 f"Likely cause: {likely_cause} Next step: {action}"
             )
         else:
+            if phase in ("Failed", "Unknown"):
+                why = status.get("reason") or phase
+                add_finding(
+                    findings, cluster, namespace, resource, "HIGH" if phase == "Failed" else "MEDIUM",
+                    f"Pod is in {phase} phase ({why})",
+                    status.get("message") or f"Pod phase is {phase}; reason: {why}.",
+                    f"Run `kubectl describe pod {name} -n {namespace}`. Failed or evicted pods are not restarted; "
+                    "fix the cause (node pressure, quotas, errors) and delete the stale pod once understood.")
             if phase == "Pending":
                 unschedulable = next(
                     (
@@ -299,10 +389,10 @@ def analyze_pods(pods, findings, cluster, namespace_filter=None):
                         msg,
                         f"Run `kubectl describe pod {name} -n {namespace}` and check node capacity, taints/tolerations, affinity, and PVCs."
                     )
-                else:
+                elif _pending_too_long(meta):
                     add_finding(
                         findings, cluster, namespace, resource, "HIGH", "Pod is not running yet",
-                        "Pod phase is Pending and no image-pull failure was detected in container status.",
+                        f"Pod phase is Pending for over {PENDING_GRACE_SECONDS // 60} minutes and no image-pull failure was detected in container status.",
                         f"Run `kubectl describe pod {name} -n {namespace}` and check scheduling events, node capacity, taints, and PVCs."
                     )
 
@@ -583,6 +673,16 @@ OPTIONAL_RESOURCES = [
     ("jobs", "jobs", True),
     ("PDBs", "pdb", True),
 ]
+# Fetched only with posture checks on, for removed-API detection: (key, kubectl resource, namespaced)
+POSTURE_RESOURCES = [
+    ("daemonsets", "daemonsets", True),
+    ("statefulsets", "statefulsets", True),
+    ("cronjobs", "cronjobs", True),
+    ("roles", "roles", True),
+    ("rolebindings", "rolebindings", True),
+    ("clusterroles", "clusterroles", False),
+    ("clusterrolebindings", "clusterrolebindings", False),
+]
 LOG_ISSUES = {
     "Container keeps restarting",
     "Container has restarted repeatedly",
@@ -681,7 +781,7 @@ def attach_logs(kubeconfig, context, findings, report):
             item["logs"] = f"[log collection limited to {MAX_LOG_PODS} pods per scan; run the kubectl logs command below]"
 
 
-def scan_cluster(kubeconfig, context, namespace, max_events, progress=None, with_logs=True):
+def scan_cluster(kubeconfig, context, namespace, max_events, progress=None, with_logs=True, posture=False):
     def report(fraction, text):
         if progress:
             progress(fraction, text)
@@ -698,6 +798,10 @@ def scan_cluster(kubeconfig, context, namespace, max_events, progress=None, with
     for key, res, shown in OPTIONAL_RESOURCES:
         resources.append((key, ["get", res, *scope, "-o", "json"]))
         if not shown:
+            hidden.add(key)
+    if posture:
+        for key, res, namespaced in POSTURE_RESOURCES:
+            resources.append((key, ["get", res, *(scope if namespaced else []), "-o", "json"]))
             hidden.add(key)
 
     data, skipped, finished = {}, [], 0
@@ -766,20 +870,24 @@ def scan_cluster(kubeconfig, context, namespace, max_events, progress=None, with
     analyze_jobs(data["jobs"], findings, context)
     analyze_pdbs(data["PDBs"], findings, context)
     correlate_changes(findings, data)
+    if posture:
+        kt_posture.analyze_posture(data["pods"], findings, context, namespace,
+                                   replicasets=data.get("replicasets"))
+        kt_deprecations.analyze(data, findings, context)
     if with_logs:
         attach_logs(kubeconfig, context, findings, report)
     report(1.0, "Scan complete")
     return findings, counts, warnings
 
 
-def scan_fleet(pairs, max_events, progress=None, max_workers=3):
+def scan_fleet(pairs, max_events, progress=None, max_workers=3, posture=False):
     results, done = {}, 0
 
     def one(index, pair):
         kubeconfig, context = pair
         summary = {"context": context, "file": kubeconfig.name}
         try:
-            found, counts, warns = scan_cluster(kubeconfig, context, None, max_events)
+            found, counts, warns = scan_cluster(kubeconfig, context, None, max_events, posture=posture)
             summary.update({"result": "OK", "counts": counts, "warnings": warns})
         except RuntimeError as exc:
             found = []
@@ -882,6 +990,10 @@ def severity_counts(findings: list[dict]):
 def run_cli(args):
     """Keep the original command-line workflow available alongside the UI."""
     config_dir = Path(args.config_dir).expanduser().resolve()
+    if getattr(args, "kubectl_timeout", None):
+        os.environ["KUBETRIAGE_KUBECTL_TIMEOUT"] = str(args.kubectl_timeout)
+    if getattr(args, "list_snoozes", False) or getattr(args, "unsnooze", None) or getattr(args, "snooze", None):
+        return _cli_snooze(args)
     if not ensure_kubectl():
         print("ERROR: kubectl was not found in PATH.", file=sys.stderr)
         return 2
@@ -921,7 +1033,8 @@ def _cli_cycle(args, selected, config_dir):
     for kubeconfig, context in selected:
         summary = {"context": context, "file": kubeconfig.name}
         try:
-            found, counts, scan_warnings = scan_cluster(kubeconfig, context, args.namespace, args.max_events)
+            found, counts, scan_warnings = scan_cluster(kubeconfig, context, args.namespace, args.max_events,
+                                                        posture=getattr(args, "posture", False))
             findings.extend(found)
             summary.update({"result": "OK", "counts": counts, "warnings": scan_warnings})
             print(f"[{context}] scanned: {counts}")
@@ -938,16 +1051,29 @@ def _cli_cycle(args, selected, config_dir):
     if ignored:
         print(f"{ignored} finding(s) hidden by custom rules")
     diff = None
+    tracked = False
     if not args.no_history:
-        if any(s.get("result") == "ERROR" for s in summaries):
-            print("WARNING: history not updated because a cluster failed to scan", file=sys.stderr)
-        else:
+        ok_contexts = [s["context"] for s in summaries if s.get("result") == "OK"]
+        if len(ok_contexts) < len(summaries):
+            print("WARNING: some clusters failed to scan; history and diff cover only the successful ones",
+                  file=sys.stderr)
+        if ok_contexts:
             try:
                 scope = kt_store.scope_key([c for _, c in selected], args.namespace)
-                diff = kt_store.track(findings, scope, args.history_db)
-                print(kt_store.diff_line(diff))
+                diff = kt_store.track(findings, scope, args.history_db,
+                                      clusters=ok_contexts if len(ok_contexts) < len(summaries) else None)
+                tracked = True
             except Exception as exc:  # noqa: BLE001 - history must never break a scan
                 print(f"WARNING: scan history unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+    if args.no_history:
+        kt_store.annotate(findings)
+    else:
+        findings, snoozed = kt_store.partition(findings, args.history_db)
+        if snoozed:
+            print(f"{len(snoozed)} snoozed finding(s) hidden (see --list-snoozes)")
+            diff = kt_store.filter_diff(diff, snoozed)
+    if tracked:
+        print(kt_store.diff_line(diff))
     incidents = kt_insights.group_incidents(findings)
     report = make_report(findings, summaries, config_dir, args.namespace)
     if incidents:
@@ -960,14 +1086,69 @@ def _cli_cycle(args, selected, config_dir):
         print(f"Report saved to {report_path.resolve()}")
     elif not args.watch:
         print(report)
+    _cli_export(args, findings, summaries, selected)
     _cli_alert(args, findings, selected, diff)
-    return 0 if any(item.get("result") == "OK" for item in summaries) else 1
+    if not any(item.get("result") == "OK" for item in summaries):
+        return 1
+    fail_on = getattr(args, "fail_on", None)
+    if fail_on:
+        if any(item.get("result") != "OK" for item in summaries):
+            print("Gate failed: at least one cluster could not be scanned, so it cannot be verified.", file=sys.stderr)
+            return 1
+        hits = kt_notify.alert_items(findings, fail_on)
+        if hits:
+            print(f"Gate failed: {len(hits)} finding(s) at {fail_on} or above.", file=sys.stderr)
+            return 3
+    return 0
+
+
+def _cli_export(args, findings, summaries, selected):
+    scope = ", ".join(c for _, c in selected)
+    jobs = ((getattr(args, "metrics_file", None), lambda: kt_export.prometheus_metrics(findings, summaries), "Metrics"),
+            (getattr(args, "json_out", None),
+             lambda: kt_export.dumps(kt_export.findings_payload(findings, summaries, scope)), "JSON findings"),
+            (getattr(args, "sarif_out", None), lambda: kt_export.dumps(kt_export.sarif(findings)), "SARIF"))
+    for target, build, label in jobs:
+        if not target:
+            continue
+        try:
+            print(f"{label} written to {kt_export.write_atomic(target, build())}")
+        except OSError as exc:
+            print(f"WARNING: could not write {label.lower()} to {target}: {exc}", file=sys.stderr)
+
+
+def _cli_snooze(args):
+    path = args.history_db
+    try:
+        if args.unsnooze:
+            ok = kt_store.unsnooze(args.unsnooze, path)
+            print("Unsnoozed." if ok else "No such snooze.")
+            return 0 if ok else 1
+        if args.snooze:
+            until = kt_store.snooze(args.snooze, args.snooze_hours, args.snooze_reason or "", "", path)
+            print(f"Snoozed {args.snooze} until {kt_store.format_ts(until)}")
+            return 0
+        rows = kt_store.list_snoozes(path)
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: snooze store unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    if not rows:
+        print("No active snoozes.")
+    for row in rows:
+        extra = f" - {row['reason']}" if row["reason"] else ""
+        print(f"{row['fp']}\tuntil {kt_store.format_ts(row['until'])}\t{row['label']}{extra}")
+    return 0
 
 
 def _cli_alert(args, findings, selected, diff):
     slack = args.notify_slack or os.environ.get("KUBETRIAGE_SLACK_WEBHOOK")
     teams = args.notify_teams or os.environ.get("KUBETRIAGE_TEAMS_WEBHOOK")
-    if not args.alert_on or not (slack or teams or args.notify_email):
+    pagerduty = getattr(args, "notify_pagerduty", None) or os.environ.get("KUBETRIAGE_PAGERDUTY_KEY")
+    webhook = getattr(args, "notify_webhook", None) or os.environ.get("KUBETRIAGE_WEBHOOK")
+    if not args.alert_on or not (slack or teams or args.notify_email or pagerduty or webhook):
         return
     only_new = diff is not None and not args.alert_repeat
     if not kt_notify.alert_items(findings, args.alert_on, only_new):
@@ -976,7 +1157,12 @@ def _cli_alert(args, findings, selected, diff):
     scope = ", ".join(c for _, c in selected)
     text = kt_notify.build_summary(findings, scope, args.alert_on, diff, only_new)
     http_ok = os.environ.get("KUBETRIAGE_ALLOW_HTTP_WEBHOOK") == "1"  # testing against a local mock only
-    for channel, outcome in kt_notify.notify(text, slack, teams, args.notify_email, allow_http=http_ok).items():
+    results = kt_notify.notify(
+        text, slack, teams, args.notify_email, pagerduty=pagerduty, webhook=webhook,
+        dedup_key="kubetriage-" + hashlib.sha256(f"{scope}|{args.alert_on}".encode()).hexdigest()[:20],
+        severity=kt_notify.top_severity(findings, args.alert_on, only_new),
+        payload=kt_notify.build_payload(findings, scope, args.alert_on, diff, only_new), allow_http=http_ok)
+    for channel, outcome in results.items():
         print(f"Alert via {channel}: {outcome}")
 
 
@@ -1015,6 +1201,12 @@ def _validate_uploaded_kubeconfig(raw: bytes, display_name: str):
         cluster_name = (cluster_entry or {}).get("name", "unnamed cluster")
         if cluster.get("certificate-authority"):
             errors.append(f"cluster {cluster_name!r} references an external certificate-authority file")
+        for field in ("server", "proxy-url"):
+            if cluster.get(field):
+                try:
+                    kt_netguard.check_url(cluster[field], ("https",) if field == "server" else ("http", "https", "socks5"))
+                except ValueError as exc:
+                    errors.append(f"cluster {cluster_name!r} {field} rejected: {exc}")
 
     if errors:
         details = "; ".join(errors[:6])
@@ -1215,13 +1407,15 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         def on_progress(fraction, text):
             bar.progress(min(max(fraction, 0.0), 1.0), text=text)
 
+        posture = bool(st.session_state.get("kt_posture", False))
         if fleet:
-            findings, summaries = scan_fleet(contexts, max(1, int(max_events)), progress=on_progress)
+            findings, summaries = scan_fleet(contexts, max(1, int(max_events)), progress=on_progress, posture=posture)
         else:
             summary = {"context": context, "file": kubeconfig.name}
             try:
                 findings, counts, scan_warnings = scan_cluster(
-                    kubeconfig, context, namespace_filter, max(1, int(max_events)), progress=on_progress)
+                    kubeconfig, context, namespace_filter, max(1, int(max_events)), progress=on_progress,
+                    posture=posture)
                 summary.update({"result": "OK", "counts": counts, "warnings": scan_warnings})
             except RuntimeError as exc:
                 summary.update({"result": "ERROR", "error": str(exc)})
@@ -1237,11 +1431,13 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         scope_key = kt_store.scope_key([c for _, c in contexts] if fleet else [context],
                                        None if fleet else namespace_filter)
         if st.session_state.get("kt_history", True):
-            if any(s.get("result") == "ERROR" for s in summaries):
-                post_warnings.append("Scan history not updated: a cluster failed to scan, so a diff would wrongly report its findings as resolved.")
-            else:
+            ok_contexts = [s["context"] for s in summaries if s.get("result") == "OK"]
+            if len(ok_contexts) < len(summaries):
+                post_warnings.append("Some clusters failed to scan: history and the diff cover only the successful ones, so the failed clusters' findings are not reported as resolved.")
+            if ok_contexts:
                 try:
-                    diff = kt_store.track(findings, scope_key)
+                    diff = kt_store.track(findings, scope_key,
+                                          clusters=ok_contexts if len(ok_contexts) < len(summaries) else None)
                     trend = kt_store.trend(scope_key)
                 except Exception as exc:  # noqa: BLE001 - history must never break a scan
                     post_warnings.append(f"Scan history unavailable: {type(exc).__name__}: {exc}")
@@ -1270,6 +1466,8 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         return
 
     findings = result["findings"]
+    findings, snoozed = kt_store.partition(findings)
+    result = {**result, "diff": kt_store.filter_diff(result.get("diff"), snoozed)}
     summary = _aggregate_summaries(summaries) if fleet else summaries[0]
     now = datetime.now(timezone.utc)
     report = make_report(findings, summaries, result["config_dir"], result["namespace"])
@@ -1290,9 +1488,12 @@ def _render_dashboard(st, config_dir: Path, source_id: str, source_label: str, m
         "report_json": json.dumps(payload, indent=2),
         "report_html": kt_ui.build_html_report(findings, summaries, scope_text, now.strftime("%Y-%m-%d %H:%M UTC")),
         "fleet": summaries if fleet else None,
+        "snoozed_count": len(snoozed),
+        "report_sarif": kt_export.dumps(kt_export.sarif(findings)),
         "base_name": "kubetriage-fleet" if fleet else f"kubetriage-{context}-{namespace_filter or 'all-namespaces'}",
     }
     kt_ui.render_results(st, render_data)
+    kt_ui.render_snooze_panel(st, findings, snoozed)
     kt_actions.render_actions(st, {"findings": findings, "scope_text": scope_text, "diff": result.get("diff")})
 
 
@@ -1322,6 +1523,9 @@ def main():
                                      help="Caps distinct event-based findings per scan; pod, node, and PVC checks remain independent.")
         st.checkbox("Save scan history (local SQLite)", value=True, key="kt_history",
                     help=f"Stores findings (with evidence and masked logs) in {kt_store.db_path()} to show new/resolved/persisting changes.")
+        st.checkbox("Include best-practice & security posture checks", value=False, key="kt_posture",
+                    help="Adds findings for privileged/root containers, host access, :latest images, missing "
+                         "resource limits and probes. Skips kube-system. Takes effect on the next scan.")
         kt_ui.sidebar_safeguards(st)
 
     uploaded = source_mode == "Upload kubeconfig"
@@ -1376,12 +1580,35 @@ def build_cli_parser():
     parser.add_argument("--notify-teams", help="Teams webhook URL (or $KUBETRIAGE_TEAMS_WEBHOOK)")
     parser.add_argument("--notify-email", help="Email recipient (SMTP via $KUBETRIAGE_SMTP_HOST/PORT/USER/PASSWORD/FROM)")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="Repeat the scan every SECONDS (scheduled scans)")
+    parser.add_argument("--posture", action="store_true", help="Include best-practice & security posture checks")
+    parser.add_argument("--fail-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"],
+                        help="CI gate: exit 3 if any finding is at/above this severity (exit 1 if a cluster could not be scanned)")
+    parser.add_argument("--metrics-file", help="Write Prometheus textfile-collector metrics to this path (atomic)")
+    parser.add_argument("--json-out", help="Write findings as JSON to this path (atomic; logs omitted)")
+    parser.add_argument("--notify-pagerduty", help="PagerDuty Events v2 routing key (or $KUBETRIAGE_PAGERDUTY_KEY)")
+    parser.add_argument("--notify-webhook", help="Generic JSON webhook URL (or $KUBETRIAGE_WEBHOOK)")
+    parser.add_argument("--sarif-out", help="Write findings as SARIF 2.1.0 to this path (atomic)")
+    parser.add_argument("--snooze", metavar="FP", help="Snooze a finding by its ID (shown in reports/UI)")
+    parser.add_argument("--snooze-hours", type=float, default=24, help="Snooze duration in hours (default 24)")
+    parser.add_argument("--snooze-reason", help="Reason recorded with --snooze")
+    parser.add_argument("--unsnooze", metavar="FP", help="Remove a snooze by finding ID")
+    parser.add_argument("--list-snoozes", action="store_true", help="List active snoozes")
+    parser.add_argument("--kubectl-timeout", type=int, metavar="SECONDS",
+                        help="Per-kubectl-call timeout (default 45, or $KUBETRIAGE_KUBECTL_TIMEOUT)")
     return parser
+
+
+CLI_FLAGS = ("--scan", "--list-contexts", "--help", "-h", "--snooze", "--unsnooze", "--list-snoozes")
+
+
+def is_cli_invocation(argv):
+    """True if argv holds a CLI flag, including the `--flag=value` form."""
+    return any(arg.split("=", 1)[0] in CLI_FLAGS for arg in argv)
 
 
 if __name__ == "__main__":
     # Streamlit runs this file without CLI flags. Normal Python invocation keeps CLI mode.
-    if any(arg in sys.argv[1:] for arg in ("--scan", "--list-contexts", "--help")):
+    if is_cli_invocation(sys.argv[1:]):
         cli_args = build_cli_parser().parse_args()
         raise SystemExit(run_cli(cli_args))
     main()

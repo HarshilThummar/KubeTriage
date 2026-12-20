@@ -136,12 +136,12 @@ class NotifyAiTests(unittest.TestCase):
                 Hook.bodies.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(json.dumps({"choices": [{"message": {"content": "Look at RES_1"}}]}).encode())
+                self.wfile.write(json.dumps({"message": {"content": "Look at RES_1"}}).encode())
         srv = HTTPServer(("127.0.0.1", 0), H2)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             Hook.bodies.clear()
-            out = kt_ai.explain([F("Pod/my-pod")], "openai", api_key="k", base_url=f"http://127.0.0.1:{srv.server_port}")
+            out = kt_ai.explain([F("Pod/my-pod")], "ollama", base_url=f"http://127.0.0.1:{srv.server_port}")
             self.assertEqual(out, "Look at my-pod")
             self.assertNotIn("my-pod", Hook.bodies[0])
         finally:

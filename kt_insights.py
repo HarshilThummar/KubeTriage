@@ -128,6 +128,46 @@ RUNBOOKS = [
         "steps": ["`kubectl describe node <node>` - conditions and events.",
                   "Check kubelet, container runtime, disk/memory pressure and network on the node."],
         "rollback": ["`kubectl cordon <node>` then `kubectl drain <node> --ignore-daemonsets` to move workloads."]}),
+    ("runs privileged", {
+        "title": "Privileged container",
+        "steps": ["`kubectl get <workload> -n <ns> -o yaml` and find `privileged: true`.",
+                  "Confirm whether the workload really needs host-level access; if not, remove it and add only specific capabilities."],
+        "rollback": ["Re-deploy from the manifest in version control with the securityContext tightened."]}),
+    ("dangerous linux capabilities", {
+        "title": "Dangerous Linux capabilities",
+        "steps": ["Review `securityContext.capabilities.add` in the workload spec.",
+                  "Use `drop: [ALL]` and add back only the minimum required."],
+        "rollback": ["Re-deploy from version control with the capability list reduced."]}),
+    ("runs as root", {
+        "title": "Container runs as root",
+        "steps": ["Set `runAsNonRoot: true` and `runAsUser` to a non-zero UID; fix file permissions in the image if it breaks."],
+        "rollback": ["Revert the securityContext change if the application cannot start as non-root."]}),
+    ("host namespaces", {
+        "title": "Host namespace sharing",
+        "steps": ["Remove hostNetwork/hostPID/hostIPC unless this is a node agent (CNI, log shipper, monitoring)."],
+        "rollback": ["Restore the previous pod spec if the workload depends on host networking."]}),
+    ("removed kubernetes api", {
+        "title": "Removed Kubernetes API version",
+        "steps": ["Find every manifest using the old apiVersion (`grep -rn 'apiVersion: <old>' .`) and upgrade it to the replacement version.",
+                  "Check Helm charts and operators that render these objects, and update them as well.",
+                  "Run `kubectl convert` or your CI manifest linter on the result before applying."],
+        "rollback": ["Not required; the live object is already served at the new version. Only the stored manifest needs updating."]}),
+    ("host filesystem path", {
+        "title": "hostPath volume",
+        "steps": ["Replace hostPath with a PVC, emptyDir, ConfigMap or Secret; if unavoidable, mount read-only and narrow the path."],
+        "rollback": ["Restore the previous volume definition if data lives on the node."]}),
+    ("mutable tag", {
+        "title": "Mutable image tag",
+        "steps": ["Pin the image to a version tag or digest so every pod runs identical code and rollbacks are exact."],
+        "rollback": ["Not required; this is a hygiene improvement."]}),
+    ("requests or limits", {
+        "title": "Missing resource requests/limits",
+        "steps": ["Measure real usage with `kubectl top pod -n <ns> --containers` and set requests near typical usage and a memory limit above peak."],
+        "rollback": ["Raise the limit if pods start getting OOMKilled after the change."]}),
+    ("health probes", {
+        "title": "Missing readiness/liveness probes",
+        "steps": ["Add a readinessProbe (gates traffic) and a livenessProbe (restarts hung containers) with sensible thresholds."],
+        "rollback": ["Loosen probe thresholds if healthy pods are restarted after the change."]}),
     ("node ", {
         "title": "Node condition",
         "steps": ["`kubectl describe node <node>` and review pressure conditions and eviction events."],

@@ -211,6 +211,9 @@ hr{border-color:var(--line)!important;}
 .kt-cl{font-family:'JetBrains Mono',monospace;font-size:.68rem;padding:3px 8px;border-radius:7px;color:#a5b4fc;background:rgba(139,92,246,.14);border:1px solid rgba(139,92,246,.35);white-space:nowrap;}
 .kt-body ul{margin:0;padding-left:18px;font-size:.84rem;color:#c3cbdc;line-height:1.6;}
 .kt-body pre.kt-log{max-height:260px;overflow:auto;color:#a7f3d0;}
+.kt-id{font-family:'JetBrains Mono',monospace;font-size:.7rem;color:var(--muted);margin-top:12px;}
+.kt-id code{background:var(--panel-2);padding:2px 6px;border-radius:6px;color:#c3cbdc;}
+.kt-zz{font-size:.64rem;font-weight:700;padding:3px 8px;border-radius:7px;color:#94a3b8;background:rgba(148,163,184,.12);border:1px solid rgba(148,163,184,.35);white-space:nowrap;}
 @media (max-width:900px){
   .kt-grid.c4,.kt-grid.c3{grid-template-columns:1fr 1fr;} .kt-result{grid-template-columns:1fr;} .kt-kpis{grid-template-columns:1fr 1fr;}
   .kt-steps{flex-direction:column;} .kt-hero h1{font-size:2.1rem;}
@@ -368,6 +371,8 @@ def _finding_card(item, show_cluster=False):
     where = e(str(item.get("namespace", "-"))) + "/" + e(str(item.get("resource", "-")))
     cluster = f'<span class="kt-cl">{e(str(item.get("cluster", "")))}</span>' if show_cluster else ""
     chip = '<span class="kt-chg">recent change</span>' if item.get("recent_change") else ""
+    if item.get("category") == "posture":
+        chip += '<span class="kt-cl">posture</span>'
     if item.get("status") == "new":
         chip += '<span class="kt-chg">new</span>'
     rb = item.get("runbook")
@@ -392,7 +397,8 @@ def _finding_card(item, show_cluster=False):
         f'{changes}{logs}{runbook}'
         f'<h6>Recommended investigation</h6><p>{_inline(item.get("action", "Validate the resource and its recent events."))}</p>'
         f'{_cmd_block(item.get("action", ""))}'
-        "</div></details>"
+        + (f'<div class="kt-id">Finding ID <code>{e(str(item["fp"]))}</code></div>' if item.get("fp") else "")
+        + "</div></details>"
     )
 
 
@@ -443,6 +449,8 @@ def render_results(st, d):
     sub = f"{len(findings)} findings · {crit_high} critical or high priority"
     if recent:
         sub += f" · {recent} linked to a change in the last 6h"
+    if d.get("snoozed_count"):
+        sub += f" · {d['snoozed_count']} snoozed (hidden)"
     scope_html = "".join("<span>" + e(str(s)) + "</span>" for s in scope)
     kpi_html = "".join("<div class=kt-kpi><b>" + e(str(v)) + "</b><span>" + k + "</span></div>" for k, v in kpis)
     _md(st, f'<div class="kt-result"><div class="kt-ring" style="--p:{score};--c:{color}"><div><b>{score}</b><small>health</small></div></div>'
@@ -488,7 +496,10 @@ def render_results(st, d):
     tab_o, tab_e = tabs["o"], tabs["e"]
     with tab_f:
         if not findings:
-            _md(st, '<div class="kt-empty"><b>All clear</b>No findings matched the current checks. This does not guarantee cluster health.</div>')
+            hidden = d.get("snoozed_count") or 0
+            extra = f" {hidden} finding(s) are snoozed; open the Snooze panel below to review them." if hidden else ""
+            _md(st, '<div class="kt-empty"><b>All clear</b>No findings matched the current checks. '
+                    f'This does not guarantee cluster health.{extra}</div>')
         else:
             kinds = sorted({_kind(i) for i in findings})
             c1, c2, c3, c4 = st.columns([3, 2, 2, 2])
@@ -504,6 +515,10 @@ def render_results(st, d):
             cl_sel = clusters
             if fleet:
                 cl_sel = st.multiselect("Cluster", clusters, default=clusters, key="kt_cluster_filter")
+            q1, q2, q3 = st.columns(3)
+            only_new = q1.checkbox("Only new", key="kt_only_new", help="Findings not seen in the previous scan")
+            only_chg = q2.checkbox("Only recent changes", key="kt_only_chg", help="Linked to a rollout in the last 6h")
+            only_posture = q3.checkbox("Only posture", key="kt_only_posture", help="Best-practice and security checks")
 
             def sev_rank(i):
                 return SEV_ORDER.index(i.get("severity", "INFO")) if i.get("severity", "INFO") in SEV_ORDER else 99
@@ -514,13 +529,17 @@ def render_results(st, d):
             q = query.casefold()
             visible = [i for i in sorted(findings, key=keyf)
                        if i.get("severity") in chosen and _kind(i) in kind_sel and str(i.get("cluster", "")) in cl_sel
+                       and (not only_new or i.get("status") == "new")
+                       and (not only_chg or i.get("recent_change"))
+                       and (not only_posture or i.get("category") == "posture")
                        and q in " ".join(str(i.get(k, "")) for k in ("issue", "namespace", "resource", "evidence", "action", "logs", "status")
                                          + ()).casefold() + " " + " ".join(map(str, i.get("changes", []))).casefold()]
             st.caption(f"Showing {len(visible)} of {total}")
             if visible:
                 _md(st, "".join(_finding_card(i, show_cluster=bool(fleet)) for i in visible))
             else:
-                _md(st, '<div class="kt-empty">No findings match the current filters.</div>')
+                _md(st, '<div class="kt-empty"><b>Nothing here</b>No findings match the current filters. '
+                        'Widen the severity or resource type, clear the search, or untick the quick filters.</div>')
     if tab_c is not None:
         with tab_c:
             rows = []
@@ -529,6 +548,7 @@ def render_results(st, d):
                 detail = s.get("error") or "; ".join(s.get("warnings", [])) or "-"
                 rows.append({"Cluster": s.get("context"), "Kubeconfig": s.get("file"),
                              "Status": "OK" if s.get("result") == "OK" else "ERROR",
+                             "Health": health(cc)[0] if s.get("result") == "OK" else None,
                              "Critical": cc["CRITICAL"], "High": cc["HIGH"], "Medium": cc["MEDIUM"],
                              "Low": cc["LOW"], "Info": cc["INFO"], "Detail": detail})
             st.dataframe(rows, hide_index=True, use_container_width=True)
@@ -567,7 +587,7 @@ def render_results(st, d):
             st.dataframe([{"Severity": s, "Findings": counts[s], "Priority": prio[s]} for s in SEV_ORDER],
                          hide_index=True, use_container_width=True)
     with tab_e:
-        a, b, c = st.columns(3)
+        a, b, c, d4 = st.columns(4)
         with a:
             st.download_button("⬇  Markdown report", data=d["report_md"], file_name=f'{d["base_name"]}.md',
                                mime="text/markdown", use_container_width=True)
@@ -577,9 +597,57 @@ def render_results(st, d):
         with c:
             st.download_button("⬇  HTML incident report", data=d.get("report_html", ""), file_name=f'{d["base_name"]}.html',
                                mime="text/html", use_container_width=True)
+        with d4:
+            st.download_button("⬇  SARIF", data=d.get("report_sarif", ""), file_name=f'{d["base_name"]}.sarif',
+                               mime="application/json", use_container_width=True)
         with st.expander("Preview Markdown report"):
             st.markdown(d["report_md"])
     st.caption("Heuristic diagnostics only. Validate findings before taking action. No cluster resources were changed.")
+
+
+DURATIONS = {"1 hour": 1, "8 hours": 8, "1 day": 24, "3 days": 72, "7 days": 168, "30 days": 720}
+
+
+def render_snooze_panel(st, active, snoozed):
+    """Snooze active findings for a while, or restore snoozed ones. Local SQLite only; never touches the cluster."""
+    import kt_store
+    with st.expander(f"Snooze / acknowledge  ·  {len(snoozed)} snoozed"):
+        st.caption("Snoozed findings are hidden from reports, alerts and the CI gate until the snooze expires. "
+                   "Stored locally; nothing changes in the cluster.")
+        ranked = sorted((f for f in active if f.get("fp")),
+                        key=lambda f: (SEV_ORDER.index(f["severity"]) if f.get("severity") in SEV_ORDER else 99))
+        if ranked:
+            labels = {f"[{f.get('severity')}] {f.get('issue')} · {f.get('resource')} · {str(f['fp'])[:6]}": f["fp"]
+                      for f in ranked[:200]}
+            pick = st.selectbox("Finding", list(labels), key="kt_snz_pick")
+            dur = st.selectbox("Duration", list(DURATIONS), index=2, key="kt_snz_dur")
+            reason = st.text_input("Reason (optional)", key="kt_snz_reason", placeholder="e.g. known issue, ticket OPS-123")
+            if st.button("Snooze finding", key="kt_snz_go"):
+                fp = labels[pick]
+                item = next(f for f in ranked if f["fp"] == fp)
+                try:
+                    kt_store.snooze(fp, DURATIONS[dur], reason, kt_store.finding_label(item))
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"Could not snooze: {type(exc).__name__}: {exc}")
+                else:
+                    st.rerun()
+        else:
+            st.caption("No active findings to snooze.")
+        if snoozed:
+            st.markdown("**Currently snoozed**")
+            for f in snoozed:
+                fp = str(f.get("fp", ""))
+                left, right = st.columns([5, 1], vertical_alignment="center")
+                until = kt_store.format_ts(f["snoozed_until"]) if f.get("snoozed_until") else "?"
+                left.markdown(f"`{fp[:6]}` {f.get('issue', '')} · `{f.get('resource', '-')}` — until {until}"
+                              + (f" — {f['snooze_reason']}" if f.get("snooze_reason") else ""))
+                if right.button("Unsnooze", key=f"kt_unsnz_{fp}"):
+                    try:
+                        kt_store.unsnooze(fp)
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(f"Could not unsnooze: {type(exc).__name__}: {exc}")
+                    else:
+                        st.rerun()
 
 
 def build_html_report(findings, summaries, scope, generated):

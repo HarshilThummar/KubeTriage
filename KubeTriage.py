@@ -149,8 +149,9 @@ _AWS_KEY = re.compile(r"AKIA[0-9A-Z]{16}")
 
 
 def mask_secrets(text):
-    text = _SECRET_KV.sub(r"\1\2***", text)
     text = _BEARER.sub("Bearer ***", text)
+    text = _SECRET_KV.sub(
+        lambda m: m.group(0) if m.group(3).lower() == "bearer" else m.group(1) + m.group(2) + "***", text)
     return _AWS_KEY.sub("AKIA****************", text)
 
 

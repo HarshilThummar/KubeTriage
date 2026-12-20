@@ -1,4 +1,6 @@
 """Streamlit panels for notifications and opt-in AI explanations (no module-level streamlit import)."""
+import os
+
 import kt_ai
 import kt_notify
 
@@ -12,14 +14,32 @@ def render_actions(st, d):
         st.caption("Sends titles, severities and resource names only - never evidence or logs. "
                    "Scheduled/recurring alerts run from the CLI: `python KubeTriage.py --scan all --watch 300 --alert-on CRITICAL ...`")
         c1, c2 = st.columns(2)
-        threshold = c1.selectbox("Alert threshold", SEV_CHOICES, index=0, key="kt_n_thr")
+        present = [s for s in SEV_CHOICES if any(f.get("severity") == s for f in findings)]
+        default_idx = SEV_CHOICES.index(present[0]) if present else 0
+        threshold = c1.selectbox("Alert threshold", SEV_CHOICES, index=default_idx, key="kt_n_thr")
         only_new = c2.checkbox("Only findings new since last scan", value=bool(diff), disabled=not diff, key="kt_n_new")
         slack = st.text_input("Slack webhook URL (https)", type="password", key="kt_n_slack")
         teams = st.text_input("Teams webhook URL (https)", type="password", key="kt_n_teams")
         email = st.text_input("Email to (uses KUBETRIAGE_SMTP_* environment variables)", key="kt_n_email")
+        if email and not os.environ.get("KUBETRIAGE_SMTP_HOST"):
+            st.warning("KUBETRIAGE_SMTP_HOST is not set in the environment that started Streamlit, so email "
+                       "cannot be sent. Set KUBETRIAGE_SMTP_HOST/PORT/USER/PASSWORD (Gmail: smtp.gmail.com, "
+                       "587, an App Password) and restart the app.")
         text = kt_notify.build_summary(findings, scope, threshold, diff, only_new)
         st.code(text, language=None)
-        if st.button("Send now", key="kt_n_send"):
+        b1, b2 = st.columns(2)
+        send_now = b1.button("Send now", key="kt_n_send")
+        send_test = b2.button("Send test message", key="kt_n_test",
+                              help="Sends a short test regardless of the threshold, to verify delivery.")
+        if send_test:
+            if not (slack or teams or email):
+                st.warning("Enter at least one destination.")
+            else:
+                for channel, outcome in kt_notify.notify("KubeTriage test message - delivery works.",
+                                                         slack or None, teams or None, email or None,
+                                                         subject="KubeTriage test").items():
+                    (st.success if outcome == "ok" else st.error)(f"{channel}: {outcome}")
+        if send_now:
             if not (slack or teams or email):
                 st.warning("Enter at least one destination.")
             elif not kt_notify.alert_items(findings, threshold, only_new):

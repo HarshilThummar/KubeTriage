@@ -84,8 +84,12 @@ def send_email(subject, text, to, host=None, port=None, user=None, password=None
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = subject, sender, to
     msg.set_content(text)
-    with smtplib.SMTP(host, port, timeout=timeout) as smtp:
-        if os.environ.get("KUBETRIAGE_SMTP_STARTTLS", "1") != "0":
+    if port == 465:
+        smtp_cm = smtplib.SMTP_SSL(host, port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        smtp_cm = smtplib.SMTP(host, port, timeout=timeout)
+    with smtp_cm as smtp:
+        if port != 465 and os.environ.get("KUBETRIAGE_SMTP_STARTTLS", "1") != "0":
             smtp.starttls(context=ssl.create_default_context())
         if user and password:
             smtp.login(user, password)
